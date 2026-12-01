@@ -24,7 +24,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ user, on
     setIsLoading(true);
     setError(null);
     try {
-      const res = await googleSignIn();
+      const res = await googleSignIn(false, !user);
       if (!res) {
         return;
       }

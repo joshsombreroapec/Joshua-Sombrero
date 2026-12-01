@@ -26,10 +26,13 @@ let pendingSignInPromise: Promise<{ user: User; accessToken: string } | null> | 
 
 // Cache the access token strictly in memory (NOT in localStorage or sessionStorage).
 let cachedAccessToken: string | null = null;
+let cachedTokenExpiresAt = 0;
+const ACCESS_TOKEN_TTL_MS = 50 * 60 * 1000;
 const tokenListeners = new Set<(hasToken: boolean) => void>();
 
 const setCachedAccessToken = (token: string | null) => {
   cachedAccessToken = token;
+  cachedTokenExpiresAt = token ? Date.now() + ACCESS_TOKEN_TTL_MS : 0;
   const hasToken = Boolean(token);
   tokenListeners.forEach((listener) => {
     try {
@@ -56,7 +59,7 @@ export const initAuth = (
   return onAuthStateChanged(auth, async (user: User | null) => {
     if (user) {
       if (onAuthSuccess) {
-        onAuthSuccess(user, cachedAccessToken);
+        onAuthSuccess(user, getAccessToken());
       }
     } else {
       setCachedAccessToken(null);
@@ -68,7 +71,8 @@ export const initAuth = (
 };
 
 export const googleSignIn = async (
-  forceConsent = false
+  forceConsent = false,
+  selectAccount = false
 ): Promise<{ user: User; accessToken: string } | null> => {
   if (pendingSignInPromise) {
     return pendingSignInPromise;
@@ -76,10 +80,19 @@ export const googleSignIn = async (
 
   pendingSignInPromise = (async () => {
     try {
-      provider.setCustomParameters({
-        prompt: forceConsent ? 'consent select_account' : 'select_account',
+      const signedInEmail = auth.currentUser?.email?.trim();
+      const customParams: Record<string, string> = {
         include_granted_scopes: 'true',
-      });
+      };
+      if (forceConsent) {
+        customParams.prompt = 'consent select_account';
+      } else if (signedInEmail && !selectAccount) {
+        customParams.login_hint = signedInEmail;
+      } else {
+        customParams.prompt = 'select_account';
+      }
+      provider.setCustomParameters(customParams);
+
       const result = await signInWithPopup(auth, provider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       if (!credential?.accessToken) {
@@ -118,6 +131,10 @@ export const googleSignIn = async (
 };
 
 export const getAccessToken = (): string | null => {
+  if (cachedAccessToken && cachedTokenExpiresAt > 0 && Date.now() >= cachedTokenExpiresAt) {
+    setCachedAccessToken(null);
+    return null;
+  }
   return cachedAccessToken;
 };
 

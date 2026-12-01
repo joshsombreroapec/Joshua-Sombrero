@@ -4203,45 +4203,36 @@ app.use((req, res, next) => {
   app.post('/api/jo/sheets/sync-pending', async (req: Request, res: Response) => {
     try {
       const token = getAuthToken(req);
-      const authorizedApprovers = getAuthorizedApprovers();
 
-      let canWriteWithOAuth = false;
       if (token) {
-        const tokenInfo = await inspectGoogleAccessToken(token);
-        if (!tokenInfo.valid) {
-          return res.status(401).json({
-            success: false,
-            needsAuth: true,
-            error: 'Your Google session expired. Please sign in again to sync Column Q.',
-          });
+        try {
+          const tokenInfo = await inspectGoogleAccessToken(token);
+          if (!tokenInfo.valid) {
+            return res.status(401).json({
+              success: false,
+              needsAuth: true,
+              error: 'Your Google session expired. Please sign in again to sync Column Q.',
+            });
+          }
+          if (
+            tokenInfo.scopes.length > 0 &&
+            !tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
+          ) {
+            return res.status(403).json({
+              success: false,
+              needsAuth: true,
+              needsConsent: true,
+              error:
+                'Google Sheets edit permission was not granted. Please sign in again and allow spreadsheet editing.',
+            });
+          }
+        } catch {
+          // Allow direct Sheets API attempt below if tokeninfo check fails transiently
         }
-        if (tokenInfo.email && !authorizedApprovers.has(tokenInfo.email)) {
-          return res.status(403).json({
-            success: false,
-            needsAuth: true,
-            error: `Account "${tokenInfo.email}" is not authorized to sync approvals to Google Sheets.`,
-          });
-        }
-        if (
-          tokenInfo.scopes.length > 0 &&
-          !tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
-        ) {
-          return res.status(403).json({
-            success: false,
-            needsAuth: true,
-            needsConsent: true,
-            error:
-              'Google Sheets edit permission was not granted. Please sign in again and allow spreadsheet editing.',
-          });
-        }
-        canWriteWithOAuth = true;
       }
 
       const activeCfg = loadJoSourceConfig();
-      const currentSheets = await ensureJoSheetsCache(
-        canWriteWithOAuth ? token : undefined,
-        false
-      );
+      const currentSheets = await ensureJoSheetsCache(token, false);
       const northSheetName =
         currentSheets.sourceConfig.matchedNorthSheet || activeCfg.northSheetName;
       const southSheetName =
@@ -4251,13 +4242,10 @@ app.use((req, res, next) => {
         activeCfg.spreadsheetId,
         northSheetName,
         southSheetName,
-        canWriteWithOAuth ? token : undefined
+        token
       );
 
-      const refreshed = await ensureJoSheetsCache(
-        canWriteWithOAuth ? token : undefined,
-        true
-      );
+      const refreshed = await ensureJoSheetsCache(token, true);
       const records = [...refreshed.northJo, ...refreshed.southJo];
       const summary = computeJoSheetsSummary(refreshed.northJo, refreshed.southJo);
 
@@ -4311,25 +4299,16 @@ app.use((req, res, next) => {
           .json({ success: false, error: 'A valid JO Number is required to approve this Job Order.' });
       }
 
-      // Inspect OAuth token best-effort to extract email/write scope; never reject or block approval from the host.
+      // Inspect OAuth token best-effort to extract email; always pass token directly to Sheets API when present.
       let verifiedEmail: string | null = null;
-      let canWriteWithOAuth = false;
       if (token) {
         try {
           const tokenInfo = await inspectGoogleAccessToken(token);
-          if (tokenInfo.valid) {
-            if (tokenInfo.email) {
-              verifiedEmail = tokenInfo.email;
-            }
-            if (
-              tokenInfo.scopes.length === 0 ||
-              tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
-            ) {
-              canWriteWithOAuth = true;
-            }
+          if (tokenInfo.valid && tokenInfo.email) {
+            verifiedEmail = tokenInfo.email;
           }
         } catch {
-          // Proceed without blocking if token inspection fails
+          // Proceed directly with Google Sheets API
         }
       }
 
@@ -4337,7 +4316,7 @@ app.use((req, res, next) => {
       const activeSpreadsheetId = activeCfg.spreadsheetId;
       // Avoid slow pre-sync when cache/snapshot is already loaded; writeApprovalToGoogleSheet reads the live tab directly.
       if (joSheetsCache.northJo.length === 0 && joSheetsCache.southJo.length === 0) {
-        await ensureJoSheetsCache(canWriteWithOAuth ? token : undefined, false);
+        await ensureJoSheetsCache(token, false);
       }
       const sheetName =
         region === 'NorthJO'
@@ -4360,7 +4339,7 @@ app.use((req, res, next) => {
         joNo,
         rowNumber: targetRowNumber,
         targetColumn: targetColLetter,
-        oauthToken: canWriteWithOAuth ? token : undefined,
+        oauthToken: token,
         approvedBy,
       });
 
@@ -4422,7 +4401,7 @@ app.use((req, res, next) => {
       };
 
       // Force-refresh live from the Google Sheet when Column Q write succeeded via OAuth
-      if (syncedToGoogleSheet && canWriteWithOAuth && token) {
+      if (syncedToGoogleSheet && token) {
         try {
           const refreshed = await ensureJoSheetsCache(token, true);
           northJo = refreshed.northJo;
@@ -4449,6 +4428,10 @@ app.use((req, res, next) => {
         targetColumn: targetColLetter,
         syncedToGoogleSheet,
         sheetSyncError: syncedToGoogleSheet ? null : writeRes.error || null,
+        needsAuth:
+          !syncedToGoogleSheet &&
+          (!token || writeRes.oauthStatus === 401 || Boolean(writeRes.needsConsent)),
+        needsConsent: !syncedToGoogleSheet && Boolean(writeRes.needsConsent),
         updatedRecord,
         sheets: {
           success: true,
@@ -4495,30 +4478,21 @@ app.use((req, res, next) => {
 
       // Inspect OAuth token best-effort without host-side rejections
       let verifiedEmail: string | null = null;
-      let canWriteWithOAuth = false;
       if (token) {
         try {
           const tokenInfo = await inspectGoogleAccessToken(token);
-          if (tokenInfo.valid) {
-            if (tokenInfo.email) {
-              verifiedEmail = tokenInfo.email;
-            }
-            if (
-              tokenInfo.scopes.length === 0 ||
-              tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
-            ) {
-              canWriteWithOAuth = true;
-            }
+          if (tokenInfo.valid && tokenInfo.email) {
+            verifiedEmail = tokenInfo.email;
           }
         } catch {
-          // Proceed without blocking if token inspection fails
+          // Proceed directly with Google Sheets API
         }
       }
 
       const activeCfg = loadJoSourceConfig();
       const activeSpreadsheetId = activeCfg.spreadsheetId;
       if (joSheetsCache.northJo.length === 0 && joSheetsCache.southJo.length === 0) {
-        await ensureJoSheetsCache(canWriteWithOAuth ? token : undefined, false);
+        await ensureJoSheetsCache(token, false);
       }
       const sheetName =
         region === 'NorthJO'
@@ -4547,7 +4521,7 @@ app.use((req, res, next) => {
         joNo,
         rowNumber: targetRowNumber,
         targetColumn: targetColLetter,
-        oauthToken: canWriteWithOAuth ? token : undefined,
+        oauthToken: token,
         approvedBy,
         value: '',
       });
@@ -4565,13 +4539,13 @@ app.use((req, res, next) => {
       if (!clearRes.synced && !isLocalPendingOnly) {
         const statusCode = clearRes.needsConsent
           ? 403
-          : clearRes.oauthStatus === 401 || !canWriteWithOAuth
+          : clearRes.oauthStatus === 401 || !token
             ? 401
             : 502;
         return res.status(statusCode).json({
           success: false,
           needsAuth:
-            !canWriteWithOAuth ||
+            !token ||
             clearRes.oauthStatus === 401 ||
             Boolean(clearRes.needsConsent),
           needsConsent: Boolean(clearRes.needsConsent),
@@ -4611,7 +4585,7 @@ app.use((req, res, next) => {
         ...buildJoSourceWriteMeta(activeSpreadsheetId),
       };
 
-      if (clearRes.synced && canWriteWithOAuth && token) {
+      if (clearRes.synced && token) {
         try {
           const refreshed = await ensureJoSheetsCache(token, true);
           northJo = refreshed.northJo;

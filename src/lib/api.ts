@@ -382,6 +382,8 @@ export async function approveSyncedJoRecord(
   approvedBy?: string;
   syncedToGoogleSheet?: boolean;
   sheetSyncError?: string | null;
+  needsAuth?: boolean;
+  needsConsent?: boolean;
   dateApproved?: string;
   sheets: SyncedJoSheetsResponse;
 }> {

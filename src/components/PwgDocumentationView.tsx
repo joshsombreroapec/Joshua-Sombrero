@@ -482,10 +482,10 @@ export const PwgDocumentationView: React.FC = () => {
     try {
       let tokenToUse = getAccessToken();
       if (requireGoogleSignIn || (!tokenToUse && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
-        const signInRes = await googleSignIn(true);
+        const signInRes = await googleSignIn(requireGoogleSignIn);
         if (!signInRes?.accessToken) {
           const cancelMsg =
-            'Google sign-in was closed before authorization completed. Click "Sign In & Sync Google Sheet" again to sync Column Q.';
+            'Google sign-in was closed before authorization completed. Click "Push to Sheet" again (or open the app in a new tab) to sync Column Q.';
           if (previewingSyncedJo) {
             setModalError(cancelMsg);
           } else {
@@ -501,15 +501,37 @@ export const PwgDocumentationView: React.FC = () => {
       if (res.sheets) setSyncedData(res.sheets);
 
       if (res.syncedCount > 0 && !res.failedCount) {
+        setModalError(null);
+        setNeedsSheetConsentRetry(false);
         showToast(`Synced ${res.syncedCount} approval(s) to Column Q in Google Sheets.`);
       } else if (res.failedCount > 0 && res.lastError) {
-        setErrorMessage(res.lastError);
+        const lowerErr = res.lastError.toLowerCase();
+        if (
+          lowerErr.includes('expired') ||
+          lowerErr.includes('invalid') ||
+          lowerErr.includes('insufficient') ||
+          lowerErr.includes('scope') ||
+          lowerErr.includes('401')
+        ) {
+          clearAccessToken();
+          setHasGoogleSession(false);
+        }
+        if (previewingSyncedJo) {
+          setModalError(res.lastError);
+        } else {
+          setErrorMessage(res.lastError);
+        }
       } else {
         showToast('All web app approvals are already synced with Google Sheets.');
       }
     } catch (err: any) {
       const lowerMsg = String(err?.message || '').toLowerCase();
-      if (err?.needsConsent || (err?.status === 403 && lowerMsg.includes('insufficient'))) {
+      if (
+        err?.needsAuth ||
+        err?.needsConsent ||
+        err?.status === 401 ||
+        (err?.status === 403 && lowerMsg.includes('insufficient'))
+      ) {
         clearAccessToken();
         setHasGoogleSession(false);
       }
@@ -528,28 +550,26 @@ export const PwgDocumentationView: React.FC = () => {
     if (!previewingSyncedJo) return;
     let token = getAccessToken();
     const currentEmail = getCurrentUserEmail();
-    const isDirectApprover =
-      currentEmail === 'jmerquiado@gmail.com' ||
-      currentEmail === 'jmerquiado.apec@gmail.com';
 
     isApprovingRef.current = true;
     setIsApproving(true);
     setModalError(null);
+    let signInNote: string | null = null;
     try {
-      // Best-effort Google Sign-In when explicitly requested or for users not already signed in
-      // as jmerquiado@gmail.com / jmerquiado.apec@gmail.com; never block approval if popup is closed/unavailable.
-      if (
-        forceConsentPopup ||
-        (!token && !syncedData?.sourceConfig?.sheetWriteConfigured && !isDirectApprover)
-      ) {
+      // Attempt Google Sign-In whenever no active token or server writer is available so Column Q
+      // writes to Google Sheets in real time; never block approval if popup is closed/unavailable.
+      if (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
         try {
           const signInRes = await googleSignIn(forceConsentPopup);
           if (signInRes?.accessToken) {
             token = signInRes.accessToken;
             setHasGoogleSession(true);
+          } else {
+            signInNote =
+              'Google sign-in popup was closed before finishing. Click "Push to Sheet" above to sync Column Q in real time.';
           }
-        } catch {
-          // Proceed cleanly without blocking approval
+        } catch (signInErr: any) {
+          signInNote = signInErr?.message || 'Google sign-in did not complete.';
         }
       }
 
@@ -585,7 +605,6 @@ export const PwgDocumentationView: React.FC = () => {
         );
       }
 
-      setNeedsSheetConsentRetry(false);
       setIsConfirmingApprove(false);
       const recSheetLabel =
         previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
@@ -594,12 +613,23 @@ export const PwgDocumentationView: React.FC = () => {
         activeEmail ||
         'jmerquiado@gmail.com / jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com';
       if (isSyncedToSheet) {
+        setNeedsSheetConsentRetry(false);
+        setModalError(null);
         showToast(
           `${previewingSyncedJo.joNo} approved (${approverLabel}) and reflected in Column ${targetCol} of ${recSheetLabel}.`
         );
       } else {
+        if (result.needsAuth || result.needsConsent) {
+          clearAccessToken();
+          setHasGoogleSession(false);
+          setNeedsSheetConsentRetry(true);
+        }
+        const syncNotice = signInNote || result.sheetSyncError;
+        if (syncNotice) {
+          setModalError(syncNotice);
+        }
         showToast(
-          `${previewingSyncedJo.joNo} approved (${approverLabel})! Queued for Google Sheet Column ${targetCol} sync.`
+          `${previewingSyncedJo.joNo} approved (${approverLabel})! Click "Push to Sheet" to sync Column ${targetCol} in ${recSheetLabel}.`
         );
       }
     } catch (err: any) {
@@ -1666,7 +1696,7 @@ export const PwgDocumentationView: React.FC = () => {
                       <button
                         type="button"
                         disabled={isSyncingPending}
-                        onClick={() => handleSyncPendingWithOptionalSignIn(false)}
+                        onClick={() => handleSyncPendingWithOptionalSignIn(needsSheetConsentRetry)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isSyncingPending ? 'animate-spin' : ''}`} />
