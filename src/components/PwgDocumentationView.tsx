@@ -12,6 +12,9 @@ import {
   Copy,
   Check,
   RefreshCw,
+  Lock,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import {
   JoSheetRegion,
@@ -20,6 +23,7 @@ import {
 } from '../lib/types';
 import {
   fetchSyncedJoSheets,
+  verifyJoApprovalPassword,
   approveSyncedJoRecord,
   removeJoSheetApproval,
   updateJoApprovalWebhook,
@@ -169,6 +173,12 @@ export const PwgDocumentationView: React.FC = () => {
 
   // Drilldown modal & approval state
   const [previewingSyncedJo, setPreviewingSyncedJo] = useState<SyncedJoRecord | null>(null);
+  const [isPromptingPassword, setIsPromptingPassword] = useState(false);
+  const [approvalPasswordInput, setApprovalPasswordInput] = useState('');
+  const [verifiedApprovalPassword, setVerifiedApprovalPassword] = useState('');
+  const [showApprovalPassword, setShowApprovalPassword] = useState(false);
+  const [isVerifyingPassword, setIsVerifyingPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
   const [isConfirmingApprove, setIsConfirmingApprove] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
   const [isConfirmingUnapprove, setIsConfirmingUnapprove] = useState(false);
@@ -401,8 +411,18 @@ export const PwgDocumentationView: React.FC = () => {
     };
   }, [filteredRecords]);
 
+  const resetApprovalPasswordState = () => {
+    setIsPromptingPassword(false);
+    setApprovalPasswordInput('');
+    setVerifiedApprovalPassword('');
+    setShowApprovalPassword(false);
+    setIsVerifyingPassword(false);
+    setPasswordError(null);
+  };
+
   const openDrilldown = (rec: SyncedJoRecord) => {
     setPreviewingSyncedJo(rec);
+    resetApprovalPasswordState();
     setIsConfirmingApprove(false);
     setIsConfirmingUnapprove(false);
     setNeedsSheetConsentRetry(false);
@@ -411,6 +431,7 @@ export const PwgDocumentationView: React.FC = () => {
 
   const closeDrilldown = () => {
     setPreviewingSyncedJo(null);
+    resetApprovalPasswordState();
     setIsConfirmingApprove(false);
     setIsConfirmingUnapprove(false);
     setNeedsSheetConsentRetry(false);
@@ -421,12 +442,41 @@ export const PwgDocumentationView: React.FC = () => {
     setModalError(null);
     setNeedsSheetConsentRetry(false);
     setIsConfirmingUnapprove(false);
-    setIsConfirmingApprove(true);
+    setIsConfirmingApprove(false);
+    setApprovalPasswordInput('');
+    setVerifiedApprovalPassword('');
+    setShowApprovalPassword(false);
+    setPasswordError(null);
+    setIsPromptingPassword(true);
+  };
+
+  const handleVerifyApprovalPassword = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = approvalPasswordInput;
+    if (!trimmed.trim()) {
+      setPasswordError('Please enter the approval password.');
+      return;
+    }
+    setIsVerifyingPassword(true);
+    setPasswordError(null);
+    try {
+      await verifyJoApprovalPassword(trimmed);
+      setVerifiedApprovalPassword(trimmed);
+      setApprovalPasswordInput('');
+      setShowApprovalPassword(false);
+      setIsPromptingPassword(false);
+      setIsConfirmingApprove(true);
+    } catch (err: any) {
+      setPasswordError(err?.message || 'Incorrect approval password.');
+    } finally {
+      setIsVerifyingPassword(false);
+    }
   };
 
   const handleStartRemoveApproveFlow = () => {
     setModalError(null);
     setNeedsSheetConsentRetry(false);
+    resetApprovalPasswordState();
     setIsConfirmingApprove(false);
     setIsConfirmingUnapprove(true);
   };
@@ -579,7 +629,8 @@ export const PwgDocumentationView: React.FC = () => {
         previewingSyncedJo.joNo,
         previewingSyncedJo.rowNumber,
         token,
-        activeEmail
+        activeEmail,
+        verifiedApprovalPassword
       );
 
       if (result.sheets) {
@@ -606,6 +657,7 @@ export const PwgDocumentationView: React.FC = () => {
       }
 
       setIsConfirmingApprove(false);
+      setVerifiedApprovalPassword('');
       const recSheetLabel =
         previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
       const approverLabel =
@@ -1785,6 +1837,91 @@ export const PwgDocumentationView: React.FC = () => {
               </div>
             </div>
 
+            {/* Password Gate before proceeding to JO Approval Confirmation */}
+            {isPromptingPassword && !isWebAppApproved(previewingSyncedJo) && (
+              <form
+                onSubmit={handleVerifyApprovalPassword}
+                className="px-5 py-4 bg-slate-50 border-b border-slate-200 space-y-3"
+              >
+                <div className="flex items-start gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#1E293B] text-white shrink-0 mt-0.5">
+                    <Lock className="w-4 h-4" />
+                  </div>
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-extrabold text-slate-900">
+                      Approval Password Required
+                    </p>
+                    <p className="text-xs text-slate-600">
+                      Enter the approval password before proceeding to approve{' '}
+                      <strong className="font-mono text-slate-900">
+                        {previewingSyncedJo.joNo}
+                      </strong>
+                      .
+                    </p>
+                  </div>
+                </div>
+
+                {passwordError && (
+                  <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-semibold flex items-center gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{passwordError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative flex-1 min-w-[200px] max-w-xs">
+                    <input
+                      type={showApprovalPassword ? 'text' : 'password'}
+                      value={approvalPasswordInput}
+                      onChange={(e) => {
+                        setApprovalPasswordInput(e.target.value);
+                        if (passwordError) setPasswordError(null);
+                      }}
+                      placeholder="Enter approval password"
+                      autoFocus
+                      autoComplete="off"
+                      disabled={isVerifyingPassword}
+                      className="w-full pl-3 pr-9 py-1.5 rounded-lg bg-white border border-slate-300 focus:border-[#2563EB] focus:outline-none text-xs font-mono text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApprovalPassword((prev) => !prev)}
+                      title={showApprovalPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      {showApprovalPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isVerifyingPassword}
+                    onClick={resetApprovalPasswordState}
+                    className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={isVerifyingPassword}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {isVerifyingPassword ? (
+                      <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isVerifyingPassword ? 'Verifying...' : 'Verify & Proceed'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
             {/* Explicit Confirmation Dialog before recording approval */}
             {isConfirmingApprove && !isWebAppApproved(previewingSyncedJo) && (
               <div className="px-5 py-4 bg-amber-50 border-b border-amber-200 space-y-3">
@@ -1870,6 +2007,7 @@ export const PwgDocumentationView: React.FC = () => {
                       disabled={isApproving}
                       onClick={() => {
                         setIsConfirmingApprove(false);
+                        resetApprovalPasswordState();
                         setNeedsSheetConsentRetry(false);
                         setModalError(null);
                       }}

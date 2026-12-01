@@ -369,12 +369,28 @@ export async function refreshSyncedJoSheets(
   );
 }
 
+export async function verifyJoApprovalPassword(
+  password: string
+): Promise<{ success: boolean }> {
+  const res = await fetch('/api/jo/sheets/verify-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+
+  return parseApiJsonResponse<{ success: boolean }>(
+    res,
+    'Incorrect approval password.'
+  );
+}
+
 export async function approveSyncedJoRecord(
   region: JoSheetRegion,
   joNo: string,
   rowNumber?: number,
   explicitToken?: string | null,
-  approverEmail?: string | null
+  approverEmail?: string | null,
+  approvalPassword?: string | null
 ): Promise<{
   success: boolean;
   updatedRecord: SyncedJoRecord | null;
@@ -403,6 +419,7 @@ export async function approveSyncedJoRecord(
       joNo,
       rowNumber,
       ...(approverEmail ? { approverEmail } : {}),
+      ...(approvalPassword ? { approvalPassword } : {}),
     }),
   });
 

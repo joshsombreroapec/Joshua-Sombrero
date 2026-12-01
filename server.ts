@@ -4274,9 +4274,33 @@ app.use((req, res, next) => {
     }
   });
 
+  function verifyJoApprovalPassword(submitted: string): boolean {
+    const expected = String(process.env.JO_APPROVAL_PASSWORD || 'pwgeo');
+    const submittedHash = crypto.createHash('sha256').update(String(submitted || ''), 'utf8').digest();
+    const expectedHash = crypto.createHash('sha256').update(expected, 'utf8').digest();
+    return crypto.timingSafeEqual(submittedHash, expectedHash);
+  }
+
+  // API Route: Verify approval password before allowing drilldown approval to proceed
+  app.post('/api/jo/sheets/verify-password', (req: Request, res: Response) => {
+    const submitted = String(req.body?.password || '');
+    if (!submitted) {
+      return res.status(400).json({
+        success: false,
+        error: 'Approval password is required.',
+      });
+    }
+    if (!verifyJoApprovalPassword(submitted)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Incorrect approval password.',
+      });
+    }
+    return res.json({ success: true });
+  });
+
   // API Route: Approve a Job Order non-destructively into Column Q (beside ENGR OTAN APPROVAL)
-  // Authorized approvers (jmerquiado@gmail.com, jmerquiado.apec@gmail.com, joshsombrero.apec@gmail.com) proceed
-  // immediately without host-side verification blocking; pushes to Google Sheets Column Q whenever write access is present.
+  // Requires approval password, then writes Column Q in Google Sheets in real time whenever write access is present.
   app.post('/api/jo/sheets/approve', async (req: Request, res: Response) => {
     try {
       const token = getAuthToken(req);
@@ -4287,6 +4311,7 @@ app.use((req, res, next) => {
       const joNo = String(body.joNo || '').trim();
       const hintedRowNumber = Number(body.rowNumber) || 0;
       const rawApproverEmail = String(body.approverEmail || '').trim().toLowerCase();
+      const submittedPassword = String(body.approvalPassword || '');
 
       if (!region) {
         return res
@@ -4297,6 +4322,13 @@ app.use((req, res, next) => {
         return res
           .status(400)
           .json({ success: false, error: 'A valid JO Number is required to approve this Job Order.' });
+      }
+      if (!verifyJoApprovalPassword(submittedPassword)) {
+        return res.status(403).json({
+          success: false,
+          needsPassword: true,
+          error: 'Incorrect or missing approval password.',
+        });
       }
 
       // Inspect OAuth token best-effort to extract email; always pass token directly to Sheets API when present.
