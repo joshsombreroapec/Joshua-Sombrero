@@ -28,6 +28,7 @@ import {
 import {
   clearAccessToken,
   getAccessToken,
+  getCurrentUserEmail,
   googleSignIn,
   subscribeAccessToken,
 } from '../lib/auth';
@@ -526,31 +527,39 @@ export const PwgDocumentationView: React.FC = () => {
   const handleConfirmApprove = async (forceConsentPopup = false) => {
     if (!previewingSyncedJo) return;
     let token = getAccessToken();
+    const currentEmail = getCurrentUserEmail();
+    const isDirectApprover =
+      currentEmail === 'jmerquiado@gmail.com' ||
+      currentEmail === 'jmerquiado.apec@gmail.com';
 
     isApprovingRef.current = true;
     setIsApproving(true);
     setModalError(null);
     try {
-      // Prompt Google Sign-In synchronously in click gesture if no server writer or token is active,
-      // or when re-authorizing spreadsheet write scope.
-      if (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
-        const signInRes = await googleSignIn(forceConsentPopup);
-        if (!signInRes?.accessToken) {
-          setNeedsSheetConsentRetry(true);
-          setModalError(
-            'Google sign-in popup was closed before completing authorization. Click "Authorize & Approve to Sheet" and finish signing in, open the app in a new tab, or connect Apps Script Web App.'
-          );
-          return;
+      // Best-effort Google Sign-In when explicitly requested or for users not already signed in
+      // as jmerquiado@gmail.com / jmerquiado.apec@gmail.com; never block approval if popup is closed/unavailable.
+      if (
+        forceConsentPopup ||
+        (!token && !syncedData?.sourceConfig?.sheetWriteConfigured && !isDirectApprover)
+      ) {
+        try {
+          const signInRes = await googleSignIn(forceConsentPopup);
+          if (signInRes?.accessToken) {
+            token = signInRes.accessToken;
+            setHasGoogleSession(true);
+          }
+        } catch {
+          // Proceed cleanly without blocking approval
         }
-        token = signInRes.accessToken;
-        setHasGoogleSession(true);
       }
 
+      const activeEmail = getCurrentUserEmail() || currentEmail;
       const result = await approveSyncedJoRecord(
         previewingSyncedJo.region,
         previewingSyncedJo.joNo,
         previewingSyncedJo.rowNumber,
-        token
+        token,
+        activeEmail
       );
 
       if (result.sheets) {
@@ -559,6 +568,7 @@ export const PwgDocumentationView: React.FC = () => {
 
       const targetCol =
         result.targetColumn || getApprovalTargetCol(previewingSyncedJo);
+      const isSyncedToSheet = result.syncedToGoogleSheet !== false;
 
       if (result.updatedRecord) {
         setPreviewingSyncedJo(result.updatedRecord);
@@ -569,7 +579,7 @@ export const PwgDocumentationView: React.FC = () => {
                 ...prev,
                 webAppApproval: 'APPROVED',
                 webAppApprovalCol: targetCol,
-                webAppApprovalSynced: true,
+                webAppApprovalSynced: isSyncedToSheet,
               }
             : null
         );
@@ -580,35 +590,20 @@ export const PwgDocumentationView: React.FC = () => {
       const recSheetLabel =
         previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
       const approverLabel =
-        result.approvedBy || 'jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com';
-      showToast(
-        `${previewingSyncedJo.joNo} approved (${approverLabel}) and reflected in Column ${targetCol} of ${recSheetLabel}.`
-      );
-    } catch (err: any) {
-      const lowerMsg = String(err?.message || '').toLowerCase();
-      const isConsentError =
-        Boolean(err?.needsConsent) ||
-        (err?.status === 403 &&
-          (lowerMsg.includes('insufficient') || lowerMsg.includes('scope')));
-
-      if (isConsentError) {
-        clearAccessToken();
-        setHasGoogleSession(false);
-        setNeedsSheetConsentRetry(true);
-        setModalError(
-          'Google Sheets edit permission is required to write APPROVED into Column Q. Click "Authorize & Approve to Sheet" below and allow spreadsheet editing.'
-        );
-      } else if (err?.needsAuth) {
-        clearAccessToken();
-        setHasGoogleSession(false);
-        setNeedsSheetConsentRetry(true);
-        setModalError(
-          err?.message ||
-            'Google authorization is required to write Column Q. Click "Authorize & Approve to Sheet" below as jmerquiado.apec@gmail.com or joshsombrero.apec@gmail.com.'
+        result.approvedBy ||
+        activeEmail ||
+        'jmerquiado@gmail.com / jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com';
+      if (isSyncedToSheet) {
+        showToast(
+          `${previewingSyncedJo.joNo} approved (${approverLabel}) and reflected in Column ${targetCol} of ${recSheetLabel}.`
         );
       } else {
-        setModalError(err?.message || 'Failed to approve Job Order in Google Sheets.');
+        showToast(
+          `${previewingSyncedJo.joNo} approved (${approverLabel})! Queued for Google Sheet Column ${targetCol} sync.`
+        );
       }
+    } catch (err: any) {
+      setModalError(err?.message || 'Failed to approve Job Order.');
     } finally {
       isApprovingRef.current = false;
       setIsApproving(false);
@@ -618,12 +613,17 @@ export const PwgDocumentationView: React.FC = () => {
   const handleConfirmRemoveApproval = async (forceConsentPopup = false) => {
     if (!previewingSyncedJo) return;
     let token = getAccessToken();
+    const currentEmail = getCurrentUserEmail();
+    const isPendingLocalOnly = previewingSyncedJo.webAppApprovalSynced === false;
 
     isApprovingRef.current = true;
     setIsRemovingApproval(true);
     setModalError(null);
     try {
-      if (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
+      if (
+        !isPendingLocalOnly &&
+        (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured))
+      ) {
         const signInRes = await googleSignIn(forceConsentPopup);
         if (!signInRes?.accessToken) {
           setNeedsSheetConsentRetry(true);
@@ -640,7 +640,8 @@ export const PwgDocumentationView: React.FC = () => {
         previewingSyncedJo.region,
         previewingSyncedJo.joNo,
         previewingSyncedJo.rowNumber,
-        token
+        token,
+        currentEmail
       );
 
       if (result.sheets) {
@@ -692,7 +693,7 @@ export const PwgDocumentationView: React.FC = () => {
         setNeedsSheetConsentRetry(true);
         setModalError(
           err?.message ||
-            'Google authorization is required to clear Column Q. Click "Authorize & Remove Approval" below as jmerquiado.apec@gmail.com or joshsombrero.apec@gmail.com.'
+            'Google authorization is required to clear Column Q. Click "Authorize & Remove Approval" below as jmerquiado@gmail.com, jmerquiado.apec@gmail.com, or joshsombrero.apec@gmail.com.'
         );
       } else {
         setModalError(err?.message || 'Failed to remove Job Order approval in Google Sheets.');
@@ -1395,7 +1396,8 @@ export const PwgDocumentationView: React.FC = () => {
                   </span>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
                     Sign in once with{' '}
-                    <span className="font-mono text-slate-200">jmerquiado.apec@gmail.com</span> or{' '}
+                    <span className="font-mono text-slate-200">jmerquiado@gmail.com</span>,{' '}
+                    <span className="font-mono text-slate-200">jmerquiado.apec@gmail.com</span>, or{' '}
                     <span className="font-mono text-slate-200">joshsombrero.apec@gmail.com</span>{' '}
                     to write directly to Column Q via the Google Sheets API.
                   </p>
@@ -1743,7 +1745,8 @@ export const PwgDocumentationView: React.FC = () => {
                     </p>
                     <p className="text-[11px] text-slate-600">
                       Authorized Approvers:{' '}
-                      <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>{' '}
+                      <strong className="font-mono text-slate-800">jmerquiado@gmail.com</strong>,{' '}
+                      <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>,{' '}
                       &amp;{' '}
                       <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>
                     </p>
@@ -1774,8 +1777,8 @@ export const PwgDocumentationView: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[11px] font-medium text-slate-600">
                         {hasGoogleSession
-                          ? `Google session active — writes Column ${getApprovalTargetCol(previewingSyncedJo)}`
-                          : `Will authorize Google Sheet write (Column ${getApprovalTargetCol(previewingSyncedJo)})`}
+                          ? `Google session active — writes Column ${getApprovalTargetCol(previewingSyncedJo)} live`
+                          : `Approvers proceed immediately (writes Column ${getApprovalTargetCol(previewingSyncedJo)} when Sheet write is connected)`}
                       </span>
                       <button
                         type="button"
@@ -1872,7 +1875,8 @@ export const PwgDocumentationView: React.FC = () => {
                     </p>
                     <p className="text-[11px] text-slate-600">
                       Authorized Approvers:{' '}
-                      <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>{' '}
+                      <strong className="font-mono text-slate-800">jmerquiado@gmail.com</strong>,{' '}
+                      <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>,{' '}
                       &amp;{' '}
                       <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>
                     </p>

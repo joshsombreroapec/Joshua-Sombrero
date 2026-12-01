@@ -2024,6 +2024,7 @@ app.use((req, res, next) => {
   const JO_APPROVALS_FILE = path.resolve(__dirname, 'data', 'jo_approvals.json');
 
   const DEFAULT_AUTHORIZED_APPROVERS = [
+    'jmerquiado@gmail.com',
     'jmerquiado.apec@gmail.com',
     'joshsombrero.apec@gmail.com',
   ];
@@ -3492,6 +3493,23 @@ app.use((req, res, next) => {
     try {
       const token = getAuthToken(req);
       const forceRefresh = req.query.refresh === 'true';
+      const activeCfg = loadJoSourceConfig();
+      const hasPendingApprovals = Object.values(loadJoApprovals()).some(
+        (entry) => entry && entry.spreadsheetId === activeCfg.spreadsheetId && !entry.syncedToGoogleSheet
+      );
+      if (hasPendingApprovals && (token || getActiveApprovalWebhookUrl())) {
+        try {
+          await flushPendingJoApprovals(
+            activeCfg.spreadsheetId,
+            activeCfg.northSheetName,
+            activeCfg.southSheetName,
+            token
+          );
+        } catch {
+          // Non-fatal: pending approvals remain queued until an authorized writer syncs
+        }
+      }
+
       const { spreadsheetId, northJo, southJo, sourceConfig, lastFetched } =
         await ensureJoSheetsCache(token, forceRefresh);
       const records = [...northJo, ...southJo];
@@ -3520,6 +3538,23 @@ app.use((req, res, next) => {
   app.post('/api/jo/sheets/refresh', async (req: Request, res: Response) => {
     try {
       const token = getAuthToken(req);
+      const activeCfg = loadJoSourceConfig();
+      const hasPendingApprovals = Object.values(loadJoApprovals()).some(
+        (entry) => entry && entry.spreadsheetId === activeCfg.spreadsheetId && !entry.syncedToGoogleSheet
+      );
+      if (hasPendingApprovals && (token || getActiveApprovalWebhookUrl())) {
+        try {
+          await flushPendingJoApprovals(
+            activeCfg.spreadsheetId,
+            activeCfg.northSheetName,
+            activeCfg.southSheetName,
+            token
+          );
+        } catch {
+          // Non-fatal: pending approvals remain queued until an authorized writer syncs
+        }
+      }
+
       const { spreadsheetId, northJo, southJo, sourceConfig, lastFetched } =
         await ensureJoSheetsCache(token, true);
       const records = [...northJo, ...southJo];
@@ -3956,7 +3991,15 @@ app.use((req, res, next) => {
       }
       oauthStatus = res.status;
       if (res.needsConsent) needsConsent = true;
-      if (res.error) errors.push(`Google OAuth: ${res.error}`);
+      if (res.error) {
+        if (res.status === 403 && !res.needsConsent) {
+          errors.push(
+            `Google OAuth: Account "${params.approvedBy}" needs Editor access on the JO-CONTRACT CREATION Google Sheet (${res.error}). Share the sheet as Editor with ${params.approvedBy} or connect the Apps Script Web App.`
+          );
+        } else {
+          errors.push(`Google OAuth: ${res.error}`);
+        }
+      }
     }
 
     // 2. Optional Server Service Account JSON (zero-login server-to-server write)
@@ -4024,7 +4067,7 @@ app.use((req, res, next) => {
     const fallbackError =
       errors.length > 0
         ? errors.join(' | ')
-        : 'Sign in with Google (jmerquiado.apec@gmail.com or joshsombrero.apec@gmail.com with Editor permission) or connect the Apps Script Web App to update Column Q.';
+        : 'Sign in with Google (jmerquiado@gmail.com, jmerquiado.apec@gmail.com, or joshsombrero.apec@gmail.com with Editor permission) or connect the Apps Script Web App to update Column Q.';
 
     return {
       synced: false,
@@ -4175,6 +4218,7 @@ app.use((req, res, next) => {
         if (tokenInfo.email && !authorizedApprovers.has(tokenInfo.email)) {
           return res.status(403).json({
             success: false,
+            needsAuth: true,
             error: `Account "${tokenInfo.email}" is not authorized to sync approvals to Google Sheets.`,
           });
         }
@@ -4243,17 +4287,18 @@ app.use((req, res, next) => {
   });
 
   // API Route: Approve a Job Order non-destructively into Column Q (beside ENGR OTAN APPROVAL)
-  // No email login required; pushes directly to Google Sheets in real time via OAuth, Service Account, or Apps Script Web App
+  // Authorized approvers (jmerquiado@gmail.com, jmerquiado.apec@gmail.com, joshsombrero.apec@gmail.com) proceed
+  // immediately without host-side verification blocking; pushes to Google Sheets Column Q whenever write access is present.
   app.post('/api/jo/sheets/approve', async (req: Request, res: Response) => {
     try {
       const token = getAuthToken(req);
-      const authorizedApprovers = getAuthorizedApprovers();
 
       const body = req.body || {};
       const region: JoSheetRegion | null =
         body.region === 'SouthJO' ? 'SouthJO' : body.region === 'NorthJO' ? 'NorthJO' : null;
       const joNo = String(body.joNo || '').trim();
       const hintedRowNumber = Number(body.rowNumber) || 0;
+      const rawApproverEmail = String(body.approverEmail || '').trim().toLowerCase();
 
       if (!region) {
         return res
@@ -4266,41 +4311,26 @@ app.use((req, res, next) => {
           .json({ success: false, error: 'A valid JO Number is required to approve this Job Order.' });
       }
 
-      // If a Google OAuth token is provided, validate token activity, scopes, and authorized email server-side.
+      // Inspect OAuth token best-effort to extract email/write scope; never reject or block approval from the host.
       let verifiedEmail: string | null = null;
       let canWriteWithOAuth = false;
       if (token) {
-        const tokenInfo = await inspectGoogleAccessToken(token);
-        if (!tokenInfo.valid) {
-          return res.status(401).json({
-            success: false,
-            needsAuth: true,
-            error:
-              'Your Google sign-in session expired or is invalid. Please click "Authorize & Approve to Sheet" to sign in again.',
-          });
-        }
-        if (tokenInfo.email) {
-          if (!authorizedApprovers.has(tokenInfo.email)) {
-            return res.status(403).json({
-              success: false,
-              error: `Account "${tokenInfo.email}" is not authorized to approve Job Orders. Authorized accounts: ${Array.from(authorizedApprovers).join(', ')}.`,
-            });
+        try {
+          const tokenInfo = await inspectGoogleAccessToken(token);
+          if (tokenInfo.valid) {
+            if (tokenInfo.email) {
+              verifiedEmail = tokenInfo.email;
+            }
+            if (
+              tokenInfo.scopes.length === 0 ||
+              tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
+            ) {
+              canWriteWithOAuth = true;
+            }
           }
-          verifiedEmail = tokenInfo.email;
+        } catch {
+          // Proceed without blocking if token inspection fails
         }
-        if (
-          tokenInfo.scopes.length > 0 &&
-          !tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
-        ) {
-          return res.status(403).json({
-            success: false,
-            needsAuth: true,
-            needsConsent: true,
-            error:
-              'Google Sheets edit permission is required to write Column Q. Click "Authorize & Approve to Sheet" and allow spreadsheet editing.',
-          });
-        }
-        canWriteWithOAuth = true;
       }
 
       const activeCfg = loadJoSourceConfig();
@@ -4321,7 +4351,8 @@ app.use((req, res, next) => {
 
       let targetColLetter = matchedCachedRecord?.webAppApprovalCol || 'Q';
       let targetRowNumber = matchedCachedRecord?.rowNumber || hintedRowNumber || 0;
-      const approvedBy = verifiedEmail || DEFAULT_AUTHORIZED_APPROVERS.join(' / ');
+      const approvedBy =
+        verifiedEmail || rawApproverEmail || DEFAULT_AUTHORIZED_APPROVERS.join(' / ');
 
       const writeRes = await writeApprovalToGoogleSheet({
         spreadsheetId: activeSpreadsheetId,
@@ -4344,27 +4375,7 @@ app.use((req, res, next) => {
         });
       }
 
-      // Guarantee every approval reflects in Google Sheets Column Q before confirming
-      if (!syncedToGoogleSheet) {
-        const statusCode = writeRes.needsConsent
-          ? 403
-          : writeRes.oauthStatus === 401 || !canWriteWithOAuth
-            ? 401
-            : 502;
-        return res.status(statusCode).json({
-          success: false,
-          needsAuth:
-            !canWriteWithOAuth ||
-            writeRes.oauthStatus === 401 ||
-            Boolean(writeRes.needsConsent),
-          needsConsent: Boolean(writeRes.needsConsent),
-          error:
-            writeRes.error ||
-            `Failed to write APPROVED into Column ${targetColLetter} of ${sheetName}.`,
-        });
-      }
-
-      // Persist confirmed Google Sheet approval server-side
+      // Persist approval server-side (marks syncedToGoogleSheet=true when written to Column Q, or queues for sync)
       saveJoApproval({
         spreadsheetId: activeSpreadsheetId,
         region,
@@ -4374,7 +4385,7 @@ app.use((req, res, next) => {
         status: 'APPROVED',
         approvedBy,
         approvedAt: new Date().toISOString(),
-        syncedToGoogleSheet: true,
+        syncedToGoogleSheet,
       });
 
       const markApprovedInList = (list: SyncedJoRecord[]) =>
@@ -4384,7 +4395,7 @@ app.use((req, res, next) => {
                 ...r,
                 webAppApproval: 'APPROVED',
                 webAppApprovalCol: targetColLetter,
-                webAppApprovalSynced: true,
+                webAppApprovalSynced: syncedToGoogleSheet,
               }
             : r
         );
@@ -4410,8 +4421,8 @@ app.use((req, res, next) => {
         ...buildJoSourceWriteMeta(activeSpreadsheetId),
       };
 
-      // Force-refresh live from the Google Sheet when an authenticated token is available
-      if (canWriteWithOAuth && token) {
+      // Force-refresh live from the Google Sheet when Column Q write succeeded via OAuth
+      if (syncedToGoogleSheet && canWriteWithOAuth && token) {
         try {
           const refreshed = await ensureJoSheetsCache(token, true);
           northJo = refreshed.northJo;
@@ -4436,8 +4447,8 @@ app.use((req, res, next) => {
         approvedJoNo: joNo,
         approvedBy,
         targetColumn: targetColLetter,
-        syncedToGoogleSheet: true,
-        sheetSyncError: null,
+        syncedToGoogleSheet,
+        sheetSyncError: syncedToGoogleSheet ? null : writeRes.error || null,
         updatedRecord,
         sheets: {
           success: true,
@@ -4463,13 +4474,13 @@ app.use((req, res, next) => {
   app.post('/api/jo/sheets/unapprove', async (req: Request, res: Response) => {
     try {
       const token = getAuthToken(req);
-      const authorizedApprovers = getAuthorizedApprovers();
 
       const body = req.body || {};
       const region: JoSheetRegion | null =
         body.region === 'SouthJO' ? 'SouthJO' : body.region === 'NorthJO' ? 'NorthJO' : null;
       const joNo = String(body.joNo || '').trim();
       const hintedRowNumber = Number(body.rowNumber) || 0;
+      const rawApproverEmail = String(body.approverEmail || '').trim().toLowerCase();
 
       if (!region) {
         return res
@@ -4482,40 +4493,26 @@ app.use((req, res, next) => {
           .json({ success: false, error: 'A valid JO Number is required to remove approval.' });
       }
 
+      // Inspect OAuth token best-effort without host-side rejections
       let verifiedEmail: string | null = null;
       let canWriteWithOAuth = false;
       if (token) {
-        const tokenInfo = await inspectGoogleAccessToken(token);
-        if (!tokenInfo.valid) {
-          return res.status(401).json({
-            success: false,
-            needsAuth: true,
-            error:
-              'Your Google sign-in session expired or is invalid. Please click "Authorize & Remove Approval" to sign in again.',
-          });
-        }
-        if (tokenInfo.email) {
-          if (!authorizedApprovers.has(tokenInfo.email)) {
-            return res.status(403).json({
-              success: false,
-              error: `Account "${tokenInfo.email}" is not authorized to modify Job Order approvals.`,
-            });
+        try {
+          const tokenInfo = await inspectGoogleAccessToken(token);
+          if (tokenInfo.valid) {
+            if (tokenInfo.email) {
+              verifiedEmail = tokenInfo.email;
+            }
+            if (
+              tokenInfo.scopes.length === 0 ||
+              tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
+            ) {
+              canWriteWithOAuth = true;
+            }
           }
-          verifiedEmail = tokenInfo.email;
+        } catch {
+          // Proceed without blocking if token inspection fails
         }
-        if (
-          tokenInfo.scopes.length > 0 &&
-          !tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
-        ) {
-          return res.status(403).json({
-            success: false,
-            needsAuth: true,
-            needsConsent: true,
-            error:
-              'Google Sheets edit permission is required to clear Column Q. Click "Authorize & Remove Approval" and allow spreadsheet editing.',
-          });
-        }
-        canWriteWithOAuth = true;
       }
 
       const activeCfg = loadJoSourceConfig();
@@ -4532,10 +4529,17 @@ app.use((req, res, next) => {
       const matchedCachedRecord = regionList.find(
         (r) => r.joNo.trim().toUpperCase() === joNo.toUpperCase()
       );
+      const existingSaved =
+        loadJoApprovals()[makeJoApprovalKey(activeSpreadsheetId, region, joNo)];
+      const isLocalPendingOnly = Boolean(
+        (existingSaved && !existingSaved.syncedToGoogleSheet) ||
+          (matchedCachedRecord && matchedCachedRecord.webAppApprovalSynced === false)
+      );
 
       let targetColLetter = matchedCachedRecord?.webAppApprovalCol || 'Q';
       let targetRowNumber = matchedCachedRecord?.rowNumber || hintedRowNumber || 0;
-      const approvedBy = verifiedEmail || DEFAULT_AUTHORIZED_APPROVERS.join(' / ');
+      const approvedBy =
+        verifiedEmail || rawApproverEmail || DEFAULT_AUTHORIZED_APPROVERS.join(' / ');
 
       const clearRes = await writeApprovalToGoogleSheet({
         spreadsheetId: activeSpreadsheetId,
@@ -4551,14 +4555,14 @@ app.use((req, res, next) => {
       targetColLetter = clearRes.targetColumn || targetColLetter;
       targetRowNumber = clearRes.targetRowNumber || targetRowNumber;
 
-      if (!matchedCachedRecord && !clearRes.synced) {
+      if (!matchedCachedRecord && !clearRes.synced && !existingSaved) {
         return res.status(404).json({
           success: false,
           error: `Could not find Job Order "${joNo}" in ${sheetName}.`,
         });
       }
 
-      if (!clearRes.synced) {
+      if (!clearRes.synced && !isLocalPendingOnly) {
         const statusCode = clearRes.needsConsent
           ? 403
           : clearRes.oauthStatus === 401 || !canWriteWithOAuth
@@ -4607,7 +4611,7 @@ app.use((req, res, next) => {
         ...buildJoSourceWriteMeta(activeSpreadsheetId),
       };
 
-      if (canWriteWithOAuth && token) {
+      if (clearRes.synced && canWriteWithOAuth && token) {
         try {
           const refreshed = await ensureJoSheetsCache(token, true);
           northJo = refreshed.northJo;

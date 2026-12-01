@@ -106,7 +106,7 @@
       "contractor": "ADY ENTERPRISES",
       "budgetRef": "FPM-M-SP-MBASE11-1",
       "joDate": "10/13/2026",
-      "dateApproved": "11/27/2026 11:16:07",
+      "dateApproved": "",
       "joNo": "FPM-JO-2026-0005",
       "contractRef": "",
       "noOfUnits": 3,
@@ -117,10 +117,9 @@
       "totalPendingOldJo": 0,
       "remarks": "MOVE IN PRIORITIZATION FOR OLD JO",
       "joshValidation": "PROCEED FOR APPROVAL",
-      "engrOtanApproval": "APPROVED",
-      "webAppApproval": "APPROVED",
-      "webAppApprovalCol": "Q",
-      "webAppApprovalSynced": true
+      "engrOtanApproval": "",
+      "webAppApproval": "",
+      "webAppApprovalCol": "Q"
     },
     {
       "id": "NorthJO-7-FPM-JO-2026-0006",
@@ -1349,5 +1348,5 @@
       "webAppApprovalCol": "Q"
     }
   ],
-  "lastFetched": 1796097593522
+  "lastFetched": 1796106190426
 }

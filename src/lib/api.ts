@@ -326,7 +326,8 @@ async function parseApiJsonResponse<T = any>(
 
   if (!res.ok) {
     const err: any = new Error(parsed?.error || fallbackError);
-    err.needsAuth = Boolean(parsed?.needsAuth || res.status === 401 || res.status === 403);
+    err.needsAuth =
+      parsed?.needsAuth !== undefined ? Boolean(parsed.needsAuth) : res.status === 401;
     err.needsConsent = Boolean(parsed?.needsConsent);
     err.status = res.status;
     throw err;
@@ -372,7 +373,8 @@ export async function approveSyncedJoRecord(
   region: JoSheetRegion,
   joNo: string,
   rowNumber?: number,
-  explicitToken?: string | null
+  explicitToken?: string | null,
+  approverEmail?: string | null
 ): Promise<{
   success: boolean;
   updatedRecord: SyncedJoRecord | null;
@@ -394,7 +396,12 @@ export async function approveSyncedJoRecord(
   const res = await fetch('/api/jo/sheets/approve', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ region, joNo, rowNumber }),
+    body: JSON.stringify({
+      region,
+      joNo,
+      rowNumber,
+      ...(approverEmail ? { approverEmail } : {}),
+    }),
   });
 
   return parseApiJsonResponse(
@@ -407,7 +414,8 @@ export async function removeJoSheetApproval(
   region: JoSheetRegion,
   joNo: string,
   rowNumber?: number,
-  explicitToken?: string | null
+  explicitToken?: string | null,
+  approverEmail?: string | null
 ): Promise<{
   success: boolean;
   clearedJoNo?: string;
@@ -427,7 +435,12 @@ export async function removeJoSheetApproval(
   const res = await fetch('/api/jo/sheets/unapprove', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ region, joNo, rowNumber }),
+    body: JSON.stringify({
+      region,
+      joNo,
+      rowNumber,
+      ...(approverEmail ? { approverEmail } : {}),
+    }),
   });
 
   return parseApiJsonResponse(
