@@ -863,30 +863,39 @@ export const PwgDocumentationView: React.FC = () => {
     const recProjectKey = (rec.projectName || '').trim().toUpperCase();
 
     // Compute Total Units and Total Energized strictly from WebNorth & WebSouth records
-    // matching the active Project filter (or the opened JO's project when unfiltered).
+    // matching the active Project and Contractor filters (or the opened JO's project when unfiltered).
     const selectedProjectKeys = parseMultiFilter(projectFilter);
     const hasProjectFilter = selectedProjectKeys.length > 0;
     const normalizedSelectedProjects = new Set(
       selectedProjectKeys.map((k) => k.trim().toUpperCase()).filter(Boolean)
     );
 
-    const matchedJoRecords = hasProjectFilter
-      ? allSyncedJoRecords.filter((r) => {
-          const rSite = (r.site || '').trim().toUpperCase();
-          const rProj = (r.projectName || '').trim().toUpperCase();
-          return (
-            (rSite !== '' && normalizedSelectedProjects.has(rSite)) ||
-            (rProj !== '' && normalizedSelectedProjects.has(rProj))
-          );
-        })
-      : allSyncedJoRecords.filter((r) => {
-          const rSite = (r.site || '').trim().toUpperCase();
-          const rProj = (r.projectName || '').trim().toUpperCase();
-          return (
-            (recSiteKey !== '' && rSite === recSiteKey) ||
-            (recProjectKey !== '' && rProj === recProjectKey)
-          );
-        });
+    const selectedContractorKeys = parseMultiFilter(contractorFilter);
+    const hasContractorFilter = selectedContractorKeys.length > 0;
+    const normalizedSelectedContractors = new Set(
+      selectedContractorKeys.map((k) => k.trim().toUpperCase()).filter(Boolean)
+    );
+
+    const matchedJoRecords = allSyncedJoRecords.filter((r) => {
+      const rSite = (r.site || '').trim().toUpperCase();
+      const rProj = (r.projectName || '').trim().toUpperCase();
+      const matchesProject = hasProjectFilter
+        ? (rSite !== '' && normalizedSelectedProjects.has(rSite)) ||
+          (rProj !== '' && normalizedSelectedProjects.has(rProj))
+        : (recSiteKey !== '' && rSite === recSiteKey) ||
+          (recProjectKey !== '' && rProj === recProjectKey);
+
+      if (!matchesProject) return false;
+
+      if (hasContractorFilter) {
+        const rContractor = (r.contractor || '').trim().toUpperCase();
+        if (!rContractor || !normalizedSelectedContractors.has(rContractor)) {
+          return false;
+        }
+      }
+
+      return true;
+    });
 
     const scopeTotalUnits = matchedJoRecords.reduce((sum, r) => sum + r.noOfUnits, 0);
     const scopeTotalEnergized = matchedJoRecords.reduce((sum, r) => sum + r.energized, 0);
@@ -894,11 +903,21 @@ export const PwgDocumentationView: React.FC = () => {
     const scopeEnergizedPct =
       scopeTotalUnits > 0 ? Number(((scopeTotalEnergized / scopeTotalUnits) * 100).toFixed(1)) : 0;
 
-    const scopeBadgeLabel = hasProjectFilter
+    const projectBadgeLabel = hasProjectFilter
       ? selectedProjectKeys.length === 1
         ? selectedProjectKeys[0]
         : `${selectedProjectKeys.length} Projects (${selectedProjectKeys.join(', ')})`
       : rec.site || rec.projectName || '—';
+
+    const contractorBadgeSuffix = hasContractorFilter
+      ? ` · ${
+          selectedContractorKeys.length === 1
+            ? selectedContractorKeys[0]
+            : `${selectedContractorKeys.length} Contractors`
+        }`
+      : '';
+
+    const scopeBadgeLabel = `${projectBadgeLabel}${contractorBadgeSuffix}`;
 
     const scopeSubtext = `${scopeJoCount} JO${scopeJoCount === 1 ? '' : 's'} in ${northSheetLabel} & ${southSheetLabel}`;
 
@@ -1020,7 +1039,13 @@ export const PwgDocumentationView: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="px-3.5 py-3 rounded-lg bg-white border border-slate-200">
                 <span className="text-[10px] font-semibold text-slate-500 block">
-                  {hasProjectFilter ? 'Total Units (Filtered Project)' : 'Total Units (Project)'}
+                  {hasProjectFilter
+                    ? hasContractorFilter
+                      ? 'Total Units (Filtered Project & Contractor)'
+                      : 'Total Units (Filtered Project)'
+                    : hasContractorFilter
+                      ? 'Total Units (Project · Filtered Contractor)'
+                      : 'Total Units (Project)'}
                 </span>
                 <span className="text-xl font-extrabold font-mono tabular-nums text-[#1E293B] mt-0.5 block">
                   {scopeTotalUnits.toLocaleString()}
@@ -1032,7 +1057,13 @@ export const PwgDocumentationView: React.FC = () => {
 
               <div className="px-3.5 py-3 rounded-lg bg-white border border-emerald-200/90">
                 <span className="text-[10px] font-semibold text-slate-500 block">
-                  {hasProjectFilter ? 'Total Energized (Filtered Project)' : 'Total Energized (Project)'}
+                  {hasProjectFilter
+                    ? hasContractorFilter
+                      ? 'Total Energized (Filtered Project & Contractor)'
+                      : 'Total Energized (Filtered Project)'
+                    : hasContractorFilter
+                      ? 'Total Energized (Project · Filtered Contractor)'
+                      : 'Total Energized (Project)'}
                 </span>
                 <span className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 mt-0.5 block">
                   {scopeTotalEnergized.toLocaleString()}
