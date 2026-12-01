@@ -1,0 +1,1993 @@
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import {
+  Download,
+  RotateCw,
+  FileDown,
+  AlertCircle,
+  CheckCircle2,
+  X,
+  RotateCcw,
+  ShieldCheck,
+  Link2,
+  Copy,
+  Check,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  JoSheetRegion,
+  SyncedJoRecord,
+  SyncedJoSheetsResponse,
+} from '../lib/types';
+import {
+  fetchSyncedJoSheets,
+  approveSyncedJoRecord,
+  removeJoSheetApproval,
+  updateJoApprovalWebhook,
+  syncPendingJoApprovals,
+} from '../lib/api';
+import {
+  clearAccessToken,
+  getAccessToken,
+  googleSignIn,
+  subscribeAccessToken,
+} from '../lib/auth';
+import { parseMultiFilter } from '../lib/filterUtils';
+import {
+  MultiSelectCheckboxFilter,
+  ActiveFilterChips,
+} from './MultiSelectCheckboxFilter';
+
+const APPS_SCRIPT_APPROVAL_CODE = `function doPost(e) {
+  try {
+    var data = JSON.parse(e.postData.contents || '{}');
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetName = data.sheetName || 'WebNorth';
+    var sheet = ss.getSheetByName(sheetName);
+    if (!sheet) {
+      return ContentService.createTextOutput(JSON.stringify({ success: false, error: 'Sheet not found: ' + sheetName }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var values = sheet.getDataRange().getValues();
+    var headerRowIdx = 0;
+    var joColIdx = -1;
+    var webAppColIdx = -1;
+    var otanColIdx = -1;
+
+    for (var r = 0; r < Math.min(values.length, 5); r++) {
+      var headers = values[r].map(function(h) { return String(h || '').trim().toUpperCase().replace(/\\s+/g, ' '); });
+      var foundJo = headers.indexOf('JO NO');
+      if (foundJo === -1) foundJo = headers.indexOf('JO NUMBER');
+      if (foundJo !== -1) {
+        headerRowIdx = r;
+        joColIdx = foundJo;
+        for (var c = 0; c < headers.length; c++) {
+          if (headers[c].indexOf('WEB APP APPROVAL') !== -1) {
+            webAppColIdx = c;
+          }
+          if (headers[c].indexOf('ENGR OTAN APPROVAL') !== -1 || headers[c].indexOf('ENGR. OTAN APPROVAL') !== -1 || headers[c].indexOf('OTAN APPROVAL') !== -1) {
+            otanColIdx = c;
+          }
+        }
+        break;
+      }
+    }
+
+    if (joColIdx === -1) {
+      return ContentService.createTextOutput(JSON.stringify({ success: false, error: 'JO NO column not found' }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var targetColIdx = webAppColIdx !== -1 ? webAppColIdx : (otanColIdx !== -1 ? otanColIdx + 1 : 16); // Column Q (1-based col 17)
+    var joNo = String(data.joNo || '').trim().toUpperCase();
+    var targetRow = -1;
+
+    for (var i = headerRowIdx + 1; i < values.length; i++) {
+      if (String(values[i][joColIdx] || '').trim().toUpperCase() === joNo) {
+        targetRow = i + 1;
+        break;
+      }
+    }
+
+    if (targetRow === -1 && Number(data.rowNumber) > headerRowIdx + 1) {
+      targetRow = Number(data.rowNumber);
+    }
+
+    if (targetRow === -1) {
+      return ContentService.createTextOutput(JSON.stringify({ success: false, error: 'JO not found: ' + joNo }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var headerCell = sheet.getRange(headerRowIdx + 1, targetColIdx + 1);
+    if (!String(headerCell.getValue() || '').trim()) {
+      headerCell.setValue('WEB APP APPROVAL');
+    }
+
+    sheet.getRange(targetRow, targetColIdx + 1).setValue(data.value !== undefined ? data.value : 'APPROVED');
+    SpreadsheetApp.flush();
+
+    return ContentService.createTextOutput(JSON.stringify({ success: true, joNo: joNo, row: targetRow }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ success: false, error: String(err) }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}`;
+
+const getTodayIso = () => new Date().toISOString().split('T')[0];
+
+const getValidationTextClass = (val: string) => {
+  const upper = (val || '').toUpperCase();
+  if (upper.includes('PROCEED')) return 'text-emerald-700 font-bold';
+  if (upper.includes('CLARIFICATION')) return 'text-amber-700 font-bold';
+  return 'text-slate-500 font-medium';
+};
+
+const getApprovalTextClass = (val: string) => {
+  const upper = (val || '').toUpperCase();
+  if (upper.includes('APPROVED')) return 'text-blue-700 font-bold';
+  if (upper.includes('DISAPPROVED') || upper.includes('REJECT')) return 'text-rose-700 font-bold';
+  return 'text-slate-400 font-medium';
+};
+
+const normalizeApprovalLabel = (val: string) => {
+  const trimmed = (val || '').trim();
+  return trimmed ? trimmed : 'Pending';
+};
+
+const isEngrOtanApproved = (rec: SyncedJoRecord) => {
+  const upper = (rec.engrOtanApproval || '').trim().toUpperCase();
+  return upper.includes('APPROVED') && !upper.includes('DISAPPROVED');
+};
+
+const isWebAppApproved = (rec: SyncedJoRecord) => {
+  const upper = (rec.webAppApproval || '').trim().toUpperCase();
+  return upper.includes('APPROVED') && !upper.includes('DISAPPROVED');
+};
+
+const isRecordApproved = (rec: SyncedJoRecord) =>
+  isEngrOtanApproved(rec) || isWebAppApproved(rec);
+
+const getApprovalTargetCol = (rec: SyncedJoRecord) =>
+  rec.webAppApprovalCol || 'Q';
+
+const isRecord100Percent = (rec: SyncedJoRecord) =>
+  rec.percentage >= 100 ||
+  (rec.date100 || '').trim() !== '' ||
+  (rec.noOfUnits > 0 && rec.energized >= rec.noOfUnits);
+
+export const PwgDocumentationView: React.FC = () => {
+  const [syncedData, setSyncedData] = useState<SyncedJoSheetsResponse | null>(null);
+  const [isLoadingSynced, setIsLoadingSynced] = useState(true);
+  const [regionTab, setRegionTab] = useState<JoSheetRegion>('NorthJO');
+
+  // Requested filters: Project, Contractor & Engr. Otan Approval (multi-select checkboxes)
+  const [projectFilter, setProjectFilter] = useState('');
+  const [contractorFilter, setContractorFilter] = useState('');
+  const [approvalFilter, setApprovalFilter] = useState('');
+
+  // Drilldown modal & approval state
+  const [previewingSyncedJo, setPreviewingSyncedJo] = useState<SyncedJoRecord | null>(null);
+  const [isConfirmingApprove, setIsConfirmingApprove] = useState(false);
+  const [isApproving, setIsApproving] = useState(false);
+  const [isConfirmingUnapprove, setIsConfirmingUnapprove] = useState(false);
+  const [isRemovingApproval, setIsRemovingApproval] = useState(false);
+  const [needsSheetConsentRetry, setNeedsSheetConsentRetry] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Real-time sheet sync controls
+  const [hasGoogleSession, setHasGoogleSession] = useState<boolean>(() => Boolean(getAccessToken()));
+  const [showLiveSyncSetup, setShowLiveSyncSetup] = useState(false);
+  const [webhookInput, setWebhookInput] = useState('');
+  const [isSavingWebhook, setIsSavingWebhook] = useState(false);
+  const [isSyncingPending, setIsSyncingPending] = useState(false);
+  const [isRefreshingSheet, setIsRefreshingSheet] = useState(false);
+  const [copiedScript, setCopiedScript] = useState(false);
+
+  const syncedModalPreviewRef = useRef<HTMLDivElement>(null);
+  const isApprovingRef = useRef(false);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 5500);
+  };
+
+  const loadSyncedSheets = useCallback(
+    async (silent = false, forceRefresh = false, explicitToken?: string | null) => {
+      if (silent && isApprovingRef.current) return;
+      if (!silent) setIsLoadingSynced(true);
+      try {
+        const res = await fetchSyncedJoSheets(forceRefresh, explicitToken);
+        if (silent && isApprovingRef.current) return;
+        setSyncedData(res);
+        setHasGoogleSession(Boolean(explicitToken || getAccessToken()));
+        setErrorMessage(null);
+      } catch (err: any) {
+        if (!silent) {
+          setErrorMessage(err.message || 'Failed to sync WebNorth and WebSouth sheets.');
+        }
+      } finally {
+        if (!silent) setIsLoadingSynced(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    return subscribeAccessToken((hasToken) => {
+      setHasGoogleSession(hasToken);
+    });
+  }, []);
+
+  useEffect(() => {
+    loadSyncedSheets(false);
+    const interval = setInterval(() => {
+      loadSyncedSheets(true, true);
+    }, 20 * 1000);
+
+    const handleFocusRefresh = () => {
+      if (!isApprovingRef.current) {
+        loadSyncedSheets(true, true);
+      }
+    };
+    const handleVisibilityRefresh = () => {
+      if (document.visibilityState === 'visible' && !isApprovingRef.current) {
+        loadSyncedSheets(true, true);
+      }
+    };
+
+    window.addEventListener('focus', handleFocusRefresh);
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', handleFocusRefresh);
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
+    };
+  }, [loadSyncedSheets]);
+
+  // Keep open drilldown modal synced whenever Google Sheet refreshes in the background
+  useEffect(() => {
+    if (!previewingSyncedJo || !syncedData) return;
+    const pool = previewingSyncedJo.region === 'NorthJO' ? syncedData.northJo : syncedData.southJo;
+    const updated = pool.find(
+      (r) =>
+        r.id === previewingSyncedJo.id ||
+        (r.joNo &&
+          previewingSyncedJo.joNo &&
+          r.joNo.trim().toUpperCase() === previewingSyncedJo.joNo.trim().toUpperCase())
+    );
+    if (updated) {
+      setPreviewingSyncedJo(updated);
+    }
+  }, [syncedData, previewingSyncedJo?.id, previewingSyncedJo?.joNo, previewingSyncedJo?.region]);
+
+  const northSheetLabel =
+    syncedData?.sourceConfig?.matchedNorthSheet ||
+    syncedData?.sourceConfig?.northSheetName ||
+    'WebNorth';
+  const southSheetLabel =
+    syncedData?.sourceConfig?.matchedSouthSheet ||
+    syncedData?.sourceConfig?.southSheetName ||
+    'WebSouth';
+  const activeSheetLabel = regionTab === 'NorthJO' ? northSheetLabel : southSheetLabel;
+
+  const allSyncedJoRecords = useMemo(() => {
+    if (!syncedData) return [];
+    return [...syncedData.northJo, ...syncedData.southJo];
+  }, [syncedData]);
+
+  const regionRecords = useMemo(() => {
+    if (!syncedData) return [];
+    return regionTab === 'NorthJO' ? syncedData.northJo : syncedData.southJo;
+  }, [syncedData, regionTab]);
+
+  // Distinct filter options for Project, Contractor and Engr. Otan Approval
+  const projectOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    regionRecords.forEach((r) => {
+      const key = (r.projectName || r.site || '').trim();
+      if (!key) return;
+      const label =
+        r.site && r.projectName && r.projectName.toUpperCase() !== r.site.toUpperCase()
+          ? `${r.projectName} (${r.site})`
+          : key;
+      if (!map.has(key)) map.set(key, label);
+    });
+    return Array.from(map.entries())
+      .map(([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [regionRecords]);
+
+  const contractorOptions = useMemo(() => {
+    const set = new Set<string>();
+    regionRecords.forEach((r) => {
+      const name = (r.contractor || '').trim();
+      if (name) set.add(name);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [regionRecords]);
+
+  const approvalOptions = useMemo(() => {
+    const set = new Set<string>();
+    regionRecords.forEach((r) => {
+      set.add(normalizeApprovalLabel(r.engrOtanApproval));
+    });
+    return Array.from(set).sort((a, b) => {
+      if (a.toUpperCase() === 'APPROVED') return -1;
+      if (b.toUpperCase() === 'APPROVED') return 1;
+      if (a === 'Pending') return 1;
+      if (b === 'Pending') return -1;
+      return a.localeCompare(b);
+    });
+  }, [regionRecords]);
+
+  const projectLabelMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    projectOptions.forEach((o) => {
+      map[o.value] = o.label;
+    });
+    return map;
+  }, [projectOptions]);
+
+  const filteredRecords = useMemo(() => {
+    const selectedProjects = new Set(parseMultiFilter(projectFilter));
+    const selectedContractors = new Set(parseMultiFilter(contractorFilter));
+    const selectedApprovals = new Set(parseMultiFilter(approvalFilter));
+
+    return regionRecords.filter((r) => {
+      if (selectedProjects.size > 0) {
+        const key = (r.projectName || r.site || '').trim();
+        if (!selectedProjects.has(key)) return false;
+      }
+      if (selectedContractors.size > 0) {
+        const contractor = (r.contractor || '').trim();
+        if (!selectedContractors.has(contractor)) return false;
+      }
+      if (selectedApprovals.size > 0) {
+        const label = normalizeApprovalLabel(r.engrOtanApproval);
+        if (!selectedApprovals.has(label)) return false;
+      }
+      return true;
+    });
+  }, [regionRecords, projectFilter, contractorFilter, approvalFilter]);
+
+  const hasActiveFilters =
+    projectFilter !== '' || contractorFilter !== '' || approvalFilter !== '';
+
+  // Summary KPIs: Total JO, Total Approved JO, Total 100%, Total Units, Total Energized + Filtered Site count
+  const activeKpis = useMemo(() => {
+    let totalApprovedJos = 0;
+    let total100 = 0;
+    let totalUnits = 0;
+    let totalEnergized = 0;
+    let totalOngoing = 0;
+    const distinctSites = new Set<string>();
+
+    for (const r of filteredRecords) {
+      if (isRecordApproved(r)) totalApprovedJos++;
+      if (isRecord100Percent(r)) total100++;
+      totalUnits += r.noOfUnits;
+      totalEnergized += r.energized;
+      totalOngoing += r.ongoing;
+      const siteKey = (r.site || r.projectName || '').trim().toUpperCase();
+      if (siteKey) distinctSites.add(siteKey);
+    }
+
+    const totalJos = filteredRecords.length;
+    const totalFilteredSites = distinctSites.size;
+    const pctApproved = totalJos > 0 ? Number(((totalApprovedJos / totalJos) * 100).toFixed(1)) : 0;
+    const pct100 = totalJos > 0 ? Number(((total100 / totalJos) * 100).toFixed(1)) : 0;
+    const pctEnergized = totalUnits > 0 ? Number(((totalEnergized / totalUnits) * 100).toFixed(1)) : 0;
+
+    return {
+      totalJos,
+      totalApprovedJos,
+      pctApproved,
+      totalFilteredSites,
+      total100,
+      pct100,
+      totalUnits,
+      totalEnergized,
+      totalOngoing,
+      pctEnergized,
+    };
+  }, [filteredRecords]);
+
+  const openDrilldown = (rec: SyncedJoRecord) => {
+    setPreviewingSyncedJo(rec);
+    setIsConfirmingApprove(false);
+    setIsConfirmingUnapprove(false);
+    setNeedsSheetConsentRetry(false);
+    setModalError(null);
+  };
+
+  const closeDrilldown = () => {
+    setPreviewingSyncedJo(null);
+    setIsConfirmingApprove(false);
+    setIsConfirmingUnapprove(false);
+    setNeedsSheetConsentRetry(false);
+    setModalError(null);
+  };
+
+  const handleStartApproveFlow = () => {
+    setModalError(null);
+    setNeedsSheetConsentRetry(false);
+    setIsConfirmingUnapprove(false);
+    setIsConfirmingApprove(true);
+  };
+
+  const handleStartRemoveApproveFlow = () => {
+    setModalError(null);
+    setNeedsSheetConsentRetry(false);
+    setIsConfirmingApprove(false);
+    setIsConfirmingUnapprove(true);
+  };
+
+  const handleManualSheetRefresh = async () => {
+    setIsRefreshingSheet(true);
+    try {
+      await loadSyncedSheets(true, true);
+      showToast('Synced latest rows from JO-CONTRACT CREATION Google Sheet.');
+    } finally {
+      setIsRefreshingSheet(false);
+    }
+  };
+
+  const handleCopyAppsScript = async () => {
+    try {
+      await navigator.clipboard.writeText(APPS_SCRIPT_APPROVAL_CODE);
+      setCopiedScript(true);
+      setTimeout(() => setCopiedScript(false), 2500);
+    } catch {
+      setErrorMessage('Could not copy Apps Script code automatically.');
+    }
+  };
+
+  const handleSaveWebhook = async () => {
+    setIsSavingWebhook(true);
+    setErrorMessage(null);
+    try {
+      const res = await updateJoApprovalWebhook(webhookInput.trim());
+      if (res.sheets) setSyncedData(res.sheets);
+      setWebhookInput('');
+      setShowLiveSyncSetup(false);
+      if (res.failedCount && res.lastError) {
+        setErrorMessage(`Saved Web App URL, but a pending sync reported: ${res.lastError}`);
+      } else if ((res.syncedCount || 0) > 0) {
+        showToast(
+          `Connected Live Sheet Write and synced ${res.syncedCount} pending approval(s) directly to Google Sheets!`
+        );
+      } else {
+        showToast('Connected Apps Script Web App. Future Approve clicks will update Google Sheets Column Q in real time.');
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to save Google Apps Script Web App URL.');
+    } finally {
+      setIsSavingWebhook(false);
+    }
+  };
+
+  const handleSyncPendingWithOptionalSignIn = async (requireGoogleSignIn = false) => {
+    setIsSyncingPending(true);
+    setErrorMessage(null);
+    setModalError(null);
+    try {
+      let tokenToUse = getAccessToken();
+      if (requireGoogleSignIn || (!tokenToUse && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
+        const signInRes = await googleSignIn(true);
+        if (!signInRes?.accessToken) {
+          const cancelMsg =
+            'Google sign-in was closed before authorization completed. Click "Sign In & Sync Google Sheet" again to sync Column Q.';
+          if (previewingSyncedJo) {
+            setModalError(cancelMsg);
+          } else {
+            setErrorMessage(cancelMsg);
+          }
+          return;
+        }
+        tokenToUse = signInRes.accessToken;
+        setHasGoogleSession(true);
+      }
+
+      const res = await syncPendingJoApprovals(tokenToUse);
+      if (res.sheets) setSyncedData(res.sheets);
+
+      if (res.syncedCount > 0 && !res.failedCount) {
+        showToast(`Synced ${res.syncedCount} approval(s) to Column Q in Google Sheets.`);
+      } else if (res.failedCount > 0 && res.lastError) {
+        setErrorMessage(res.lastError);
+      } else {
+        showToast('All web app approvals are already synced with Google Sheets.');
+      }
+    } catch (err: any) {
+      const lowerMsg = String(err?.message || '').toLowerCase();
+      if (err?.needsConsent || (err?.status === 403 && lowerMsg.includes('insufficient'))) {
+        clearAccessToken();
+        setHasGoogleSession(false);
+      }
+      const msg = err?.message || 'Could not sync approvals to Google Sheets.';
+      if (previewingSyncedJo) {
+        setModalError(msg);
+      } else {
+        setErrorMessage(msg);
+      }
+    } finally {
+      setIsSyncingPending(false);
+    }
+  };
+
+  const handleConfirmApprove = async (forceConsentPopup = false) => {
+    if (!previewingSyncedJo) return;
+    let token = getAccessToken();
+
+    isApprovingRef.current = true;
+    setIsApproving(true);
+    setModalError(null);
+    try {
+      // Prompt Google Sign-In synchronously in click gesture if no server writer or token is active,
+      // or when re-authorizing spreadsheet write scope.
+      if (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
+        const signInRes = await googleSignIn(forceConsentPopup);
+        if (!signInRes?.accessToken) {
+          setNeedsSheetConsentRetry(true);
+          setModalError(
+            'Google sign-in popup was closed before completing authorization. Click "Authorize & Approve to Sheet" and finish signing in, open the app in a new tab, or connect Apps Script Web App.'
+          );
+          return;
+        }
+        token = signInRes.accessToken;
+        setHasGoogleSession(true);
+      }
+
+      const result = await approveSyncedJoRecord(
+        previewingSyncedJo.region,
+        previewingSyncedJo.joNo,
+        previewingSyncedJo.rowNumber,
+        token
+      );
+
+      if (result.sheets) {
+        setSyncedData(result.sheets);
+      }
+
+      const targetCol =
+        result.targetColumn || getApprovalTargetCol(previewingSyncedJo);
+
+      if (result.updatedRecord) {
+        setPreviewingSyncedJo(result.updatedRecord);
+      } else {
+        setPreviewingSyncedJo((prev) =>
+          prev
+            ? {
+                ...prev,
+                webAppApproval: 'APPROVED',
+                webAppApprovalCol: targetCol,
+                webAppApprovalSynced: true,
+              }
+            : null
+        );
+      }
+
+      setNeedsSheetConsentRetry(false);
+      setIsConfirmingApprove(false);
+      const recSheetLabel =
+        previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
+      const approverLabel =
+        result.approvedBy || 'jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com';
+      showToast(
+        `${previewingSyncedJo.joNo} approved (${approverLabel}) and reflected in Column ${targetCol} of ${recSheetLabel}.`
+      );
+    } catch (err: any) {
+      const lowerMsg = String(err?.message || '').toLowerCase();
+      const isConsentError =
+        Boolean(err?.needsConsent) ||
+        (err?.status === 403 &&
+          (lowerMsg.includes('insufficient') || lowerMsg.includes('scope')));
+
+      if (isConsentError) {
+        clearAccessToken();
+        setHasGoogleSession(false);
+        setNeedsSheetConsentRetry(true);
+        setModalError(
+          'Google Sheets edit permission is required to write APPROVED into Column Q. Click "Authorize & Approve to Sheet" below and allow spreadsheet editing.'
+        );
+      } else if (err?.needsAuth) {
+        clearAccessToken();
+        setHasGoogleSession(false);
+        setNeedsSheetConsentRetry(true);
+        setModalError(
+          err?.message ||
+            'Google authorization is required to write Column Q. Click "Authorize & Approve to Sheet" below as jmerquiado.apec@gmail.com or joshsombrero.apec@gmail.com.'
+        );
+      } else {
+        setModalError(err?.message || 'Failed to approve Job Order in Google Sheets.');
+      }
+    } finally {
+      isApprovingRef.current = false;
+      setIsApproving(false);
+    }
+  };
+
+  const handleConfirmRemoveApproval = async (forceConsentPopup = false) => {
+    if (!previewingSyncedJo) return;
+    let token = getAccessToken();
+
+    isApprovingRef.current = true;
+    setIsRemovingApproval(true);
+    setModalError(null);
+    try {
+      if (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
+        const signInRes = await googleSignIn(forceConsentPopup);
+        if (!signInRes?.accessToken) {
+          setNeedsSheetConsentRetry(true);
+          setModalError(
+            'Google sign-in popup was closed before completing authorization. Click "Authorize & Remove Approval" and finish signing in, open the app in a new tab, or connect Apps Script Web App.'
+          );
+          return;
+        }
+        token = signInRes.accessToken;
+        setHasGoogleSession(true);
+      }
+
+      const result = await removeJoSheetApproval(
+        previewingSyncedJo.region,
+        previewingSyncedJo.joNo,
+        previewingSyncedJo.rowNumber,
+        token
+      );
+
+      if (result.sheets) {
+        setSyncedData(result.sheets);
+      }
+
+      const targetCol =
+        result.targetColumn || getApprovalTargetCol(previewingSyncedJo);
+
+      if (result.updatedRecord) {
+        setPreviewingSyncedJo(result.updatedRecord);
+      } else {
+        setPreviewingSyncedJo((prev) =>
+          prev
+            ? {
+                ...prev,
+                webAppApproval: '',
+                webAppApprovalCol: targetCol,
+                webAppApprovalSynced: undefined,
+              }
+            : null
+        );
+      }
+
+      setNeedsSheetConsentRetry(false);
+      setIsConfirmingUnapprove(false);
+      const recSheetLabel =
+        previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
+      showToast(
+        `Removed approval for ${previewingSyncedJo.joNo} in Column ${targetCol} of ${recSheetLabel}.`
+      );
+    } catch (err: any) {
+      const lowerMsg = String(err?.message || '').toLowerCase();
+      const isConsentError =
+        Boolean(err?.needsConsent) ||
+        (err?.status === 403 &&
+          (lowerMsg.includes('insufficient') || lowerMsg.includes('scope')));
+
+      if (isConsentError) {
+        clearAccessToken();
+        setHasGoogleSession(false);
+        setNeedsSheetConsentRetry(true);
+        setModalError(
+          'Google Sheets edit permission is required to clear Column Q. Click "Authorize & Remove Approval" below and allow spreadsheet editing.'
+        );
+      } else if (err?.needsAuth) {
+        clearAccessToken();
+        setHasGoogleSession(false);
+        setNeedsSheetConsentRetry(true);
+        setModalError(
+          err?.message ||
+            'Google authorization is required to clear Column Q. Click "Authorize & Remove Approval" below as jmerquiado.apec@gmail.com or joshsombrero.apec@gmail.com.'
+        );
+      } else {
+        setModalError(err?.message || 'Failed to remove Job Order approval in Google Sheets.');
+      }
+    } finally {
+      isApprovingRef.current = false;
+      setIsRemovingApproval(false);
+    }
+  };
+
+  const handleExportCsv = () => {
+    const headers = [
+      'Sheet',
+      'JO NO',
+      'SITE',
+      'PROJECT',
+      'CONTRACTOR',
+      'BUDGET REF',
+      'JO DATE',
+      'DATE APPROVED',
+      'CONTRACT REF',
+      'NO OF UNITS',
+      'ENERGIZED',
+      'ONGOING',
+      'PERCENTAGE',
+      'DATE 100%',
+      'TOTAL PENDING FOR OLD JO',
+      'REMARKS',
+      'JOSH VALIDATION',
+      'ENGR OTAN APPROVAL',
+      'WEB APP APPROVAL',
+    ];
+    const escape = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = filteredRecords.map((r) =>
+      [
+        r.region,
+        r.joNo,
+        r.site,
+        r.projectName,
+        r.contractor,
+        r.budgetRef,
+        r.joDate,
+        r.dateApproved,
+        r.contractRef,
+        r.noOfUnits,
+        r.energized,
+        r.ongoing,
+        `${r.percentage}%`,
+        r.date100,
+        r.totalPendingOldJo,
+        r.remarks,
+        r.joshValidation,
+        r.engrOtanApproval,
+        r.webAppApproval,
+      ]
+        .map(escape)
+        .join(',')
+    );
+    const csv = [headers.map(escape).join(','), ...rows].join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pwg_${regionTab.toLowerCase()}_${getTodayIso()}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportElementToPdf = async (element: HTMLElement | null, fileName: string) => {
+    if (!element) return;
+    setIsExportingPdf(true);
+    try {
+      const [{ default: jsPDF }, { default: html2canvas }] = await Promise.all([
+        import('jspdf'),
+        import('html2canvas-pro'),
+      ]);
+
+      const canvas = await html2canvas(element, {
+        scale: 2,
+        useCORS: true,
+        backgroundColor: '#FFFFFF',
+        logging: false,
+      });
+
+      const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+      const pageWidth = pdf.internal.pageSize.getWidth();
+      const pageHeight = pdf.internal.pageSize.getHeight();
+      const margin = 10;
+      const printableW = pageWidth - margin * 2;
+      const printableH = pageHeight - margin * 2;
+
+      const imgW = printableW;
+      const imgH = (canvas.height * imgW) / canvas.width;
+
+      if (imgH <= printableH) {
+        pdf.addImage(canvas.toDataURL('image/png'), 'PNG', margin, margin, imgW, imgH);
+      } else {
+        let remainingHeight = imgH;
+        let positionY = 0;
+        let pageIndex = 0;
+        const pageSlicePx = Math.floor((printableH / imgH) * canvas.height);
+
+        while (remainingHeight > 0 && pageIndex < 20) {
+          if (pageIndex > 0) pdf.addPage();
+          const sliceCanvas = document.createElement('canvas');
+          const sliceH = Math.min(pageSlicePx, canvas.height - positionY);
+          sliceCanvas.width = canvas.width;
+          sliceCanvas.height = sliceH;
+          const ctx = sliceCanvas.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
+            ctx.drawImage(canvas, 0, positionY, canvas.width, sliceH, 0, 0, canvas.width, sliceH);
+            const sliceMmH = (sliceH * imgW) / canvas.width;
+            pdf.addImage(sliceCanvas.toDataURL('image/png'), 'PNG', margin, margin, imgW, sliceMmH);
+          }
+          positionY += pageSlicePx;
+          remainingHeight -= printableH;
+          pageIndex++;
+        }
+      }
+
+      pdf.save(`${fileName.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`);
+    } catch (err: any) {
+      console.error('PDF generation failed:', err);
+      setModalError(err.message || 'Failed to generate Job Order PDF.');
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const renderSyncedJoSummaryDocument = (rec: SyncedJoRecord) => {
+    const recSheetLabel = rec.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
+    const recSiteKey = (rec.site || '').trim().toUpperCase();
+    const recProjectKey = (rec.projectName || '').trim().toUpperCase();
+
+    // Compute Total Units and Total Energized strictly from WebNorth & WebSouth records
+    // matching the active Project filter (or the opened JO's project when unfiltered).
+    const selectedProjectKeys = parseMultiFilter(projectFilter);
+    const hasProjectFilter = selectedProjectKeys.length > 0;
+    const normalizedSelectedProjects = new Set(
+      selectedProjectKeys.map((k) => k.trim().toUpperCase()).filter(Boolean)
+    );
+
+    const matchedJoRecords = hasProjectFilter
+      ? allSyncedJoRecords.filter((r) => {
+          const rSite = (r.site || '').trim().toUpperCase();
+          const rProj = (r.projectName || '').trim().toUpperCase();
+          return (
+            (rSite !== '' && normalizedSelectedProjects.has(rSite)) ||
+            (rProj !== '' && normalizedSelectedProjects.has(rProj))
+          );
+        })
+      : allSyncedJoRecords.filter((r) => {
+          const rSite = (r.site || '').trim().toUpperCase();
+          const rProj = (r.projectName || '').trim().toUpperCase();
+          return (
+            (recSiteKey !== '' && rSite === recSiteKey) ||
+            (recProjectKey !== '' && rProj === recProjectKey)
+          );
+        });
+
+    const scopeTotalUnits = matchedJoRecords.reduce((sum, r) => sum + r.noOfUnits, 0);
+    const scopeTotalEnergized = matchedJoRecords.reduce((sum, r) => sum + r.energized, 0);
+    const scopeJoCount = matchedJoRecords.length;
+    const scopeEnergizedPct =
+      scopeTotalUnits > 0 ? Number(((scopeTotalEnergized / scopeTotalUnits) * 100).toFixed(1)) : 0;
+
+    const scopeBadgeLabel = hasProjectFilter
+      ? selectedProjectKeys.length === 1
+        ? selectedProjectKeys[0]
+        : `${selectedProjectKeys.length} Projects (${selectedProjectKeys.join(', ')})`
+      : rec.site || rec.projectName || '—';
+
+    const scopeSubtext = `${scopeJoCount} JO${scopeJoCount === 1 ? '' : 's'} in ${northSheetLabel} & ${southSheetLabel}`;
+
+    return (
+      <div className="bg-white text-slate-900 p-5 sm:p-7 space-y-5 text-xs">
+        {/* Document Header */}
+        <div className="flex items-start justify-between gap-4 pb-4 border-b-2 border-slate-900">
+          <div className="flex items-center gap-3">
+            <img
+              src="/assets/aistudio/image_9ffff062.png"
+              alt="Power-Water Group"
+              referrerPolicy="no-referrer"
+              className="w-11 h-11 rounded-lg object-contain bg-slate-900 p-1 shrink-0"
+            />
+            <div>
+              <p className="text-[11px] font-bold text-slate-500 tracking-wide">Power-Water Group</p>
+              <h3 className="text-lg font-extrabold text-slate-900 tracking-tight leading-tight">
+                Job Order Record Summary
+              </h3>
+              <p className="text-[11px] text-slate-600">
+                JO-CONTRACT CREATION · {recSheetLabel} (Row {rec.rowNumber})
+              </p>
+            </div>
+          </div>
+          <div className="text-right shrink-0">
+            <p className="text-[11px] text-slate-500 font-medium">Job Order No.</p>
+            <p className="text-base font-extrabold font-mono tabular-nums text-[#2563EB]">
+              {rec.joNo || '—'}
+            </p>
+            <p className="text-[11px] text-slate-600 font-mono tabular-nums mt-0.5">
+              JO Date: {rec.joDate || '—'}
+            </p>
+          </div>
+        </div>
+
+        {/* Section 1: Job Order Details */}
+        <div className="rounded-xl bg-slate-50/80 border border-slate-200 p-4 space-y-3">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+            Job Order Details
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-x-5 gap-y-3">
+            <div>
+              <span className="text-[11px] text-slate-500 block">Site / Project</span>
+              <span className="font-bold text-slate-900">
+                {rec.site}
+                {rec.projectName && rec.projectName.toUpperCase() !== recSiteKey
+                  ? ` · ${rec.projectName}`
+                  : ''}
+              </span>
+            </div>
+            <div>
+              <span className="text-[11px] text-slate-500 block">Contractor</span>
+              <span className="font-bold text-slate-900">{rec.contractor || '—'}</span>
+            </div>
+            <div>
+              <span className="text-[11px] text-slate-500 block">Budget Reference</span>
+              <span className="font-mono font-semibold text-slate-800">{rec.budgetRef || '—'}</span>
+            </div>
+            <div>
+              <span className="text-[11px] text-slate-500 block">Contract Reference</span>
+              <span className="font-mono font-semibold text-slate-800">{rec.contractRef || '—'}</span>
+            </div>
+            <div>
+              <span className="text-[11px] text-slate-500 block">Date Approved</span>
+              <span className="font-mono font-semibold text-slate-800">{rec.dateApproved || 'Pending'}</span>
+            </div>
+            <div>
+              <span className="text-[11px] text-slate-500 block">Date 100% Completed</span>
+              <span className="font-mono font-semibold text-slate-800">{rec.date100 || '—'}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Section 2: Job Order Unit Progress */}
+        <div className="space-y-2">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+            Job Order Progress
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-center">
+              <span className="text-[10px] font-medium text-slate-500 block">No. of Units</span>
+              <span className="text-lg font-extrabold font-mono tabular-nums text-slate-900 mt-0.5 block">
+                {rec.noOfUnits.toLocaleString()}
+              </span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-center">
+              <span className="text-[10px] font-medium text-slate-500 block">Energized</span>
+              <span className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 mt-0.5 block">
+                {rec.energized.toLocaleString()}
+              </span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-center">
+              <span className="text-[10px] font-medium text-slate-500 block">Ongoing</span>
+              <span className="text-lg font-extrabold font-mono tabular-nums text-amber-700 mt-0.5 block">
+                {rec.ongoing.toLocaleString()}
+              </span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-center">
+              <span className="text-[10px] font-medium text-slate-500 block">Completion</span>
+              <span className="text-lg font-extrabold font-mono tabular-nums text-[#2563EB] mt-0.5 block">
+                {rec.percentage}%
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Section 3: Pre-Approval Summary (Top) + Approval Status (Bottom) */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+          {/* Top of Approval Status: Project Filter Total Units & Total Energized (WebNorth & WebSouth) + Pending Old JO */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Project Summary ({northSheetLabel} &amp; {southSheetLabel}) &amp; Pending Old JO
+              </p>
+              <span className="text-[10px] font-semibold text-slate-500 font-mono">
+                {scopeBadgeLabel}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="px-3.5 py-3 rounded-lg bg-white border border-slate-200">
+                <span className="text-[10px] font-semibold text-slate-500 block">
+                  {hasProjectFilter ? 'Total Units (Filtered Project)' : 'Total Units (Project)'}
+                </span>
+                <span className="text-xl font-extrabold font-mono tabular-nums text-[#1E293B] mt-0.5 block">
+                  {scopeTotalUnits.toLocaleString()}
+                </span>
+                <span className="text-[10px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+                  {scopeSubtext}
+                </span>
+              </div>
+
+              <div className="px-3.5 py-3 rounded-lg bg-white border border-emerald-200/90">
+                <span className="text-[10px] font-semibold text-slate-500 block">
+                  {hasProjectFilter ? 'Total Energized (Filtered Project)' : 'Total Energized (Project)'}
+                </span>
+                <span className="text-xl font-extrabold font-mono tabular-nums text-emerald-700 mt-0.5 block">
+                  {scopeTotalEnergized.toLocaleString()}
+                </span>
+                <span className="text-[10px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+                  {scopeEnergizedPct}% of {scopeTotalUnits.toLocaleString()} units energized
+                </span>
+              </div>
+
+              <div className="px-3.5 py-3 rounded-lg bg-white border border-amber-200/90">
+                <span className="text-[10px] font-semibold text-slate-500 block">
+                  Pending Old JO
+                </span>
+                <span
+                  className={`text-xl font-extrabold font-mono tabular-nums mt-0.5 block ${
+                    rec.totalPendingOldJo > 0 ? 'text-amber-700' : 'text-slate-800'
+                  }`}
+                >
+                  {rec.totalPendingOldJo.toLocaleString()}
+                </span>
+                <span className="text-[10px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+                  Site {rec.site || '—'} backlog
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Approval Status */}
+          <div className="pt-3.5 border-t border-slate-200 space-y-2.5">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              Approval Status
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="px-3.5 py-2.5 rounded-lg bg-white border border-slate-200">
+                <span className="text-[10px] font-medium text-slate-500 block mb-1">
+                  Josh Validation
+                </span>
+                <span className={`text-xs ${getValidationTextClass(rec.joshValidation)}`}>
+                  {rec.joshValidation || 'Pending Validation'}
+                </span>
+              </div>
+              <div className="px-3.5 py-2.5 rounded-lg bg-white border border-slate-200">
+                <span className="text-[10px] font-medium text-slate-500 block mb-1">
+                  Engr. Otan Approval
+                </span>
+                <span className={`text-xs ${getApprovalTextClass(rec.engrOtanApproval)}`}>
+                  {rec.engrOtanApproval || 'Pending Approval'}
+                </span>
+              </div>
+              <div
+                className={`px-3.5 py-2.5 rounded-lg bg-white border ${
+                  isWebAppApproved(rec)
+                    ? rec.webAppApprovalSynced === false
+                      ? 'border-amber-300 bg-amber-50/40'
+                      : 'border-emerald-300 bg-emerald-50/40'
+                    : 'border-slate-200'
+                }`}
+              >
+                <span className="text-[10px] font-medium text-slate-500 block mb-1">
+                  Web App Approval (Col {getApprovalTargetCol(rec)})
+                </span>
+                <span
+                  className={`text-xs ${
+                    isWebAppApproved(rec)
+                      ? rec.webAppApprovalSynced === false
+                        ? 'text-amber-700 font-bold'
+                        : 'text-emerald-700 font-bold'
+                      : 'text-slate-400 font-medium'
+                  }`}
+                >
+                  {isWebAppApproved(rec)
+                    ? rec.webAppApprovalSynced === false
+                      ? `${rec.webAppApproval} (Pending Sheet Sync)`
+                      : rec.webAppApproval
+                    : 'Pending'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Section 4: Remarks */}
+        {rec.remarks && (
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
+              Remarks
+            </span>
+            <p className="text-slate-800 font-medium leading-relaxed">{rec.remarks}</p>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-5 pb-6">
+      {/* Top Workspace Header */}
+      <div className="p-5 rounded-2xl bg-[#1E293B] border border-[#CBD5E1]/20 text-white">
+        <div className="flex items-center gap-2 text-xs text-slate-300 font-medium">
+          <span>PWG Documentation</span>
+          <span aria-hidden="true">/</span>
+          <span className="text-[#38bdf8] font-semibold">JO Creation</span>
+        </div>
+        <h2 className="text-xl font-bold text-white tracking-tight mt-1">
+          JO Creation
+        </h2>
+        <p className="text-xs text-slate-300 mt-1">
+          Automatically synced with <strong>{northSheetLabel}</strong> ({syncedData?.northJo.length ?? 0}) and{' '}
+          <strong>{southSheetLabel}</strong> ({syncedData?.southJo.length ?? 0}) from the JO-CONTRACT CREATION Google Sheet.
+        </p>
+      </div>
+
+      {/* Feedback Alerts */}
+      {toastMessage && (
+        <div className="px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-semibold flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{toastMessage}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setToastMessage(null)}
+            className="text-emerald-700 hover:text-emerald-950 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {errorMessage && (
+        <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-semibold flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{errorMessage}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="text-rose-700 hover:text-rose-950 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Summary KPI Strip: Total JO, Total Approved JO, Total 100%, Total Units, Total Energized */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
+        <div className="p-4 rounded-xl bg-white border border-[#CBD5E1]">
+          <span className="text-xs text-slate-500 font-medium block">Total JO</span>
+          <span className="text-2xl font-extrabold font-mono tabular-nums text-[#1E293B] mt-1 block">
+            {activeKpis.totalJos.toLocaleString()}
+          </span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+            {activeSheetLabel} {hasActiveFilters ? `(of ${regionRecords.length})` : ''}
+          </span>
+        </div>
+
+        <div className="p-4 rounded-xl bg-white border border-[#CBD5E1]">
+          <span className="text-xs text-slate-500 font-medium block">Total Approved JO</span>
+          <span className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1 block">
+            {activeKpis.totalApprovedJos.toLocaleString()}
+          </span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+            {activeKpis.pctApproved}% of filtered JOs approved
+          </span>
+        </div>
+
+        <div className="p-4 rounded-xl bg-white border border-[#CBD5E1]">
+          <span className="text-xs text-slate-500 font-medium block">Total 100%</span>
+          <span className="text-2xl font-extrabold font-mono tabular-nums text-[#2563EB] mt-1 block">
+            {activeKpis.total100.toLocaleString()}
+          </span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+            {activeKpis.pct100}% of filtered JOs completed
+          </span>
+        </div>
+
+        <div className="p-4 rounded-xl bg-white border border-[#CBD5E1]">
+          <span className="text-xs text-slate-500 font-medium block">Total Units</span>
+          <span className="text-2xl font-extrabold font-mono tabular-nums text-[#1E293B] mt-1 block">
+            {activeKpis.totalUnits.toLocaleString()}
+          </span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+            Ongoing: <strong className="text-amber-700">{activeKpis.totalOngoing.toLocaleString()}</strong>
+          </span>
+        </div>
+
+        <div className="p-4 rounded-xl bg-white border border-[#CBD5E1] col-span-2 sm:col-span-1">
+          <span className="text-xs text-slate-500 font-medium block">Total Energized</span>
+          <span className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1 block">
+            {activeKpis.totalEnergized.toLocaleString()}
+          </span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 block">
+            {activeKpis.pctEnergized}% of total units energized
+          </span>
+        </div>
+      </div>
+
+      {/* Filters & Sheet Controls Card: NorthJO/SouthJO, Export CSV, Project, Contractor & Engr. Otan Approval */}
+      <div className="p-4 rounded-2xl bg-[#1E293B] border border-[#CBD5E1]/20 space-y-3.5">
+        {/* Top Row: Sheet Tabs (NorthJO / SouthJO) + Reset & Export CSV */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/80">
+          <div className="flex items-center gap-1 p-1 bg-[#0F172A] border border-[#CBD5E1]/20 rounded-xl w-fit">
+            <button
+              type="button"
+              onClick={() => {
+                setRegionTab('NorthJO');
+                setProjectFilter('');
+                setContractorFilter('');
+              }}
+              className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                regionTab === 'NorthJO'
+                  ? 'bg-[#2563EB] text-white shadow-2xs'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              {northSheetLabel} ({syncedData?.northJo.length ?? 0})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRegionTab('SouthJO');
+                setProjectFilter('');
+                setContractorFilter('');
+              }}
+              className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                regionTab === 'SouthJO'
+                  ? 'bg-emerald-600 text-white shadow-2xs'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              {southSheetLabel} ({syncedData?.southJo.length ?? 0})
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(syncedData?.sourceConfig?.pendingSheetSyncCount || 0) > 0 && (
+              <button
+                type="button"
+                disabled={isSyncingPending}
+                onClick={() => handleSyncPendingWithOptionalSignIn(false)}
+                className="flex items-center gap-1.5 py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingPending ? 'animate-spin' : ''}`} />
+                <span>
+                  {isSyncingPending
+                    ? 'Syncing...'
+                    : `Push ${syncedData?.sourceConfig?.pendingSheetSyncCount} to Sheet`}
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowLiveSyncSetup((v) => !v)}
+              className={`flex items-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                syncedData?.sourceConfig?.sheetWriteConfigured || hasGoogleSession
+                  ? 'bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 border-emerald-500/40'
+                  : 'bg-[#0F172A] hover:bg-slate-800 text-amber-300 border-amber-400/40'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>
+                {syncedData?.sourceConfig?.sheetWriteConfigured || hasGoogleSession
+                  ? 'Live Sheet Sync: On'
+                  : 'Connect Live Sheet Write'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isRefreshingSheet}
+              onClick={handleManualSheetRefresh}
+              title="Sync latest changes from Google Sheet"
+              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-slate-200 border border-[#CBD5E1]/30 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              <RotateCw className={`w-3.5 h-3.5 ${isRefreshingSheet ? 'animate-spin text-[#38bdf8]' : ''}`} />
+              <span>Sync Sheet</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setProjectFilter('');
+                setContractorFilter('');
+                setApprovalFilter('');
+              }}
+              disabled={!hasActiveFilters}
+              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-slate-200 border border-[#CBD5E1]/30 text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={filteredRecords.length === 0}
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-[#0F172A] hover:bg-slate-800 text-white border border-[#CBD5E1]/30 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 text-[#38bdf8]" />
+              <span>Export CSV</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Optional Real-Time Google Sheet Write Setup Drawer */}
+        {showLiveSyncSetup && (
+          <div className="p-4 rounded-xl bg-[#0F172A] border border-[#CBD5E1]/25 text-slate-200 space-y-3 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="font-bold text-white">
+                  Real-Time Column Q Write Setup (JO-CONTRACT CREATION)
+                </p>
+                <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                  Google Sheets requires authorization to edit cells. Connect once via{' '}
+                  <strong>Apps Script Web App</strong> (no email login needed for approvers) or{' '}
+                  <strong>Sign in with Google</strong> as an authorized approver.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLiveSyncSetup(false)}
+                className="text-slate-400 hover:text-white p-1 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {syncedData?.sourceConfig?.sheetWriteWarning && (
+              <div className="px-3 py-2 rounded-lg bg-amber-950/60 border border-amber-500/40 text-amber-200 text-[11px] leading-relaxed">
+                {syncedData.sourceConfig.sheetWriteWarning}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {/* Option A: Zero-Login Apps Script Web App */}
+              <div className="p-3 rounded-lg bg-[#1E293B] border border-slate-700 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-emerald-300">
+                    Option 1: Passwordless Apps Script Web App
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyAppsScript}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-semibold text-white cursor-pointer"
+                  >
+                    {copiedScript ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        <span>Copied Code</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-[#38bdf8]" />
+                        <span>Copy Apps Script</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  In <strong>JO-CONTRACT CREATION</strong>, open{' '}
+                  <em>Extensions → Apps Script</em>, paste the copied code, click{' '}
+                  <em>Deploy → New deployment → Web app</em> (Execute as: <strong>Me</strong>,
+                  Who has access: <strong>Anyone</strong>), and paste the Web App URL below:
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={webhookInput}
+                    onChange={(e) => setWebhookInput(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/.../exec"
+                    className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#0F172A] border border-slate-600 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#38bdf8]"
+                  />
+                  <button
+                    type="button"
+                    disabled={isSavingWebhook || !webhookInput.trim()}
+                    onClick={handleSaveWebhook}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {isSavingWebhook ? 'Connecting...' : 'Save & Connect'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Option B: Instant Google OAuth session */}
+              <div className="p-3 rounded-lg bg-[#1E293B] border border-slate-700 flex flex-col justify-between gap-2.5">
+                <div className="space-y-1">
+                  <span className="font-bold text-[#38bdf8] block">
+                    Option 2: Authorize via Google Sign-In
+                  </span>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Sign in once with{' '}
+                    <span className="font-mono text-slate-200">jmerquiado.apec@gmail.com</span> or{' '}
+                    <span className="font-mono text-slate-200">joshsombrero.apec@gmail.com</span>{' '}
+                    to write directly to Column Q via the Google Sheets API.
+                  </p>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-slate-400">
+                    Pending sync:{' '}
+                    <strong className="font-mono text-white">
+                      {syncedData?.sourceConfig?.pendingSheetSyncCount ?? 0}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSyncingPending}
+                    onClick={() => handleSyncPendingWithOptionalSignIn(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>
+                      {hasGoogleSession
+                        ? 'Sync Pending Approvals Now'
+                        : 'Sign In & Sync Google Sheet'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Filter Controls Row: Project, Contractor & Engr. Otan Approval */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <MultiSelectCheckboxFilter
+            label="Project"
+            options={projectOptions}
+            value={projectFilter}
+            onChange={setProjectFilter}
+            placeholder="All Projects"
+          />
+
+          <MultiSelectCheckboxFilter
+            label="Contractor"
+            options={contractorOptions}
+            value={contractorFilter}
+            onChange={setContractorFilter}
+            placeholder="All Contractors"
+          />
+
+          <MultiSelectCheckboxFilter
+            label="Engr. Otan Approval"
+            options={approvalOptions}
+            value={approvalFilter}
+            onChange={setApprovalFilter}
+            placeholder="All Approval Statuses"
+            searchable={false}
+          />
+        </div>
+
+        <ActiveFilterChips
+          groups={[
+            {
+              key: 'project',
+              label: 'Project',
+              value: projectFilter,
+              labelMap: projectLabelMap,
+              onChange: setProjectFilter,
+            },
+            {
+              key: 'contractor',
+              label: 'Contractor',
+              value: contractorFilter,
+              onChange: setContractorFilter,
+            },
+            {
+              key: 'approval',
+              label: 'Engr. Otan Approval',
+              value: approvalFilter,
+              onChange: setApprovalFilter,
+            },
+          ]}
+        />
+      </div>
+
+      {/* Synced Sheet Card */}
+      <div className="bg-white rounded-2xl border border-[#CBD5E1] overflow-hidden">
+
+        {/* Fixed-Viewport Scrollable Table (Up/Down & Side-to-Side Scroll Only) */}
+        {isLoadingSynced ? (
+          <div className="h-[60vh] min-h-[380px] flex items-center justify-center gap-2 text-xs text-slate-500">
+            <RotateCw className="w-4 h-4 animate-spin text-[#2563EB]" />
+            <span>Syncing {northSheetLabel} and {southSheetLabel} sheets...</span>
+          </div>
+        ) : filteredRecords.length === 0 ? (
+          <div className="h-[40vh] min-h-[260px] flex items-center justify-center text-xs text-slate-500">
+            No matching records found in {activeSheetLabel}.
+          </div>
+        ) : (
+          <div className="w-full h-[64vh] min-h-[420px] overflow-x-auto overflow-y-auto overscroll-contain">
+            <table className="w-max min-w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 z-10 bg-slate-50 shadow-[inset_0_-1px_0_#CBD5E1]">
+                <tr className="text-[11px] text-slate-600">
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">#</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">JO No.</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Site</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Project</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Contractor</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Budget Ref</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">JO Date</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Date Approved</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Contract Ref</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">No. of Units</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Energized</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Ongoing</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Percentage</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Date 100%</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Total Pending Old JO</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Remarks</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Josh Validation</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Engr. Otan Approval</th>
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Web App Approval</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Drilldown</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {filteredRecords.map((rec, idx) => (
+                  <tr
+                    key={rec.id}
+                    onClick={() => openDrilldown(rec)}
+                    className="hover:bg-blue-50/50 transition-colors cursor-pointer"
+                  >
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                      {idx + 1}
+                    </td>
+                    <td className="py-2.5 px-4 whitespace-nowrap">
+                      <span className="font-mono font-bold tabular-nums text-[#2563EB] hover:underline">
+                        {rec.joNo || '—'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 font-mono font-bold text-[#1E293B] whitespace-nowrap">
+                      {rec.site || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-medium text-slate-700 whitespace-nowrap">
+                      {rec.projectName || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-semibold text-[#1E293B] whitespace-nowrap">
+                      {rec.contractor || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] font-semibold text-slate-800 whitespace-nowrap">
+                      {rec.budgetRef || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] tabular-nums text-slate-700 whitespace-nowrap">
+                      {rec.joDate || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap">
+                      {rec.dateApproved || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                      {rec.contractRef || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-[#1E293B] whitespace-nowrap">
+                      {rec.noOfUnits.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-emerald-700 whitespace-nowrap">
+                      {rec.energized.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-amber-700 whitespace-nowrap">
+                      {rec.ongoing.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                      {rec.percentage}%
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap">
+                      {rec.date100 || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                      {rec.totalPendingOldJo.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-4 text-[11px] text-slate-600 whitespace-nowrap">
+                      {rec.remarks || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-[11px] whitespace-nowrap">
+                      <span className={getValidationTextClass(rec.joshValidation)}>
+                        {rec.joshValidation || '—'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-[11px] whitespace-nowrap">
+                      <span className={getApprovalTextClass(rec.engrOtanApproval)}>
+                        {rec.engrOtanApproval || 'Pending'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-[11px] whitespace-nowrap">
+                      <span
+                        className={
+                          isWebAppApproved(rec)
+                            ? rec.webAppApprovalSynced === false
+                              ? 'text-amber-700 font-bold'
+                              : 'text-emerald-700 font-bold'
+                            : 'text-slate-400 font-medium'
+                        }
+                      >
+                        {isWebAppApproved(rec)
+                          ? rec.webAppApprovalSynced === false
+                            ? `${rec.webAppApproval} (Pending Sheet)`
+                            : rec.webAppApproval
+                          : '—'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openDrilldown(rec);
+                        }}
+                        title="Open JO Drilldown"
+                        className="p-1.5 text-slate-600 hover:text-[#2563EB] hover:bg-blue-50 rounded-lg cursor-pointer"
+                      >
+                        <FileDown className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* JO Drilldown Modal with Approve Sync to Google Sheets */}
+      {previewingSyncedJo && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#CBD5E1] shadow-2xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-5 py-3.5 bg-[#1E293B] text-white flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <h3 className="text-sm font-bold">
+                  {previewingSyncedJo.joNo} ·{' '}
+                  {previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel}
+                </h3>
+                <p className="text-[11px] text-slate-300">
+                  {previewingSyncedJo.site}
+                  {previewingSyncedJo.projectName && previewingSyncedJo.projectName !== previewingSyncedJo.site
+                    ? ` (${previewingSyncedJo.projectName})`
+                    : ''}{' '}
+                  · {previewingSyncedJo.contractor}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {isWebAppApproved(previewingSyncedJo) ? (
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border ${
+                        previewingSyncedJo.webAppApprovalSynced === false
+                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                          : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>
+                        {previewingSyncedJo.webAppApprovalSynced === false
+                          ? `Approved (Pending Sheet Sync) · Col ${getApprovalTargetCol(previewingSyncedJo)}`
+                          : `Approved · Col ${getApprovalTargetCol(previewingSyncedJo)}`}
+                      </span>
+                    </span>
+                    {previewingSyncedJo.webAppApprovalSynced === false && (
+                      <button
+                        type="button"
+                        disabled={isSyncingPending}
+                        onClick={() => handleSyncPendingWithOptionalSignIn(false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingPending ? 'animate-spin' : ''}`} />
+                        <span>Push to Sheet</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isRemovingApproval}
+                      onClick={handleStartRemoveApproveFlow}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                      title="Clear APPROVED from Column Q in Google Sheets"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Remove Approval</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isApproving}
+                    onClick={handleStartApproveFlow}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Approve</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isExportingPdf}
+                  onClick={() =>
+                    exportElementToPdf(
+                      syncedModalPreviewRef.current,
+                      previewingSyncedJo.joNo || previewingSyncedJo.id
+                    )
+                  }
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-[#2563EB] hover:bg-[#1d4ed8] text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isExportingPdf ? (
+                    <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>Download PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={closeDrilldown}
+                  className="p-1.5 text-slate-300 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Explicit Confirmation Dialog before recording approval */}
+            {isConfirmingApprove && !isWebAppApproved(previewingSyncedJo) && (
+              <div className="px-5 py-4 bg-amber-50 border-b border-amber-200 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <p className="text-xs font-extrabold text-slate-900">
+                      Confirm Job Order Approval?
+                    </p>
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      This will write <strong>APPROVED</strong> directly into{' '}
+                      <strong>Column {getApprovalTargetCol(previewingSyncedJo)}</strong> (Row{' '}
+                      {previewingSyncedJo.rowNumber} in{' '}
+                      <strong>
+                        {previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel}
+                      </strong>
+                      , right beside <strong>ENGR OTAN APPROVAL</strong>) for{' '}
+                      <strong className="font-mono text-slate-900">{previewingSyncedJo.joNo}</strong>.
+                      Original Google Sheet data will not be modified.
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      Authorized Approvers:{' '}
+                      <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>{' '}
+                      &amp;{' '}
+                      <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>
+                    </p>
+                  </div>
+                </div>
+
+                {syncedData?.sourceConfig?.sheetWriteWarning &&
+                  !syncedData?.sourceConfig?.sheetWriteConfigured &&
+                  !hasGoogleSession && (
+                    <div className="px-3 py-2 rounded-lg bg-amber-100/80 border border-amber-300 text-amber-900 text-[11px] leading-relaxed">
+                      {syncedData.sourceConfig.sheetWriteWarning}
+                    </div>
+                  )}
+
+                {modalError && (
+                  <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-semibold flex items-center gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{modalError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+                  {syncedData?.sourceConfig?.sheetWriteConfigured ? (
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      Real-time Google Sheet Column {getApprovalTargetCol(previewingSyncedJo)} sync is active
+                    </span>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-medium text-slate-600">
+                        {hasGoogleSession
+                          ? `Google session active — writes Column ${getApprovalTargetCol(previewingSyncedJo)}`
+                          : `Will authorize Google Sheet write (Column ${getApprovalTargetCol(previewingSyncedJo)})`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowLiveSyncSetup(true);
+                          closeDrilldown();
+                        }}
+                        className="text-[11px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                      >
+                        Setup Apps Script Web App
+                      </button>
+                      {(needsSheetConsentRetry || modalError) && typeof window !== 'undefined' && (
+                        <a
+                          href={window.location.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-semibold text-slate-700 hover:text-slate-900 underline"
+                        >
+                          Open in New Tab
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isApproving}
+                      onClick={() => {
+                        setIsConfirmingApprove(false);
+                        setNeedsSheetConsentRetry(false);
+                        setModalError(null);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+
+                    {needsSheetConsentRetry ? (
+                      <button
+                        type="button"
+                        disabled={isApproving}
+                        onClick={() => handleConfirmApprove(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        {isApproving ? (
+                          <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isApproving ? 'Authorizing...' : 'Authorize & Approve to Sheet'}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isApproving}
+                        onClick={() => handleConfirmApprove(false)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        {isApproving ? (
+                          <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isApproving ? 'Writing to Sheet...' : 'Confirm & Approve to Sheet'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Explicit Confirmation Dialog before removing approval */}
+            {isConfirmingUnapprove && isWebAppApproved(previewingSyncedJo) && (
+              <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <p className="text-xs font-extrabold text-slate-900">
+                      Remove Job Order Approval?
+                    </p>
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      This will clear <strong>APPROVED</strong> from{' '}
+                      <strong>Column {getApprovalTargetCol(previewingSyncedJo)}</strong> (Row{' '}
+                      {previewingSyncedJo.rowNumber} in{' '}
+                      <strong>
+                        {previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel}
+                      </strong>
+                      ) for{' '}
+                      <strong className="font-mono text-slate-900">{previewingSyncedJo.joNo}</strong>.
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      Authorized Approvers:{' '}
+                      <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>{' '}
+                      &amp;{' '}
+                      <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>
+                    </p>
+                  </div>
+                </div>
+
+                {modalError && (
+                  <div className="px-3 py-2 rounded-lg bg-rose-100 border border-rose-300 text-rose-900 text-xs font-semibold flex items-center gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{modalError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+                  {syncedData?.sourceConfig?.sheetWriteConfigured ? (
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      Real-time Google Sheet Column {getApprovalTargetCol(previewingSyncedJo)} sync is active
+                    </span>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-medium text-slate-600">
+                        {hasGoogleSession
+                          ? `Google session active — clears Column ${getApprovalTargetCol(previewingSyncedJo)}`
+                          : `Will authorize Google Sheet edit (Column ${getApprovalTargetCol(previewingSyncedJo)})`}
+                      </span>
+                      {(needsSheetConsentRetry || modalError) && typeof window !== 'undefined' && (
+                        <a
+                          href={window.location.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-semibold text-slate-700 hover:text-slate-900 underline"
+                        >
+                          Open in New Tab
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isRemovingApproval}
+                      onClick={() => {
+                        setIsConfirmingUnapprove(false);
+                        setNeedsSheetConsentRetry(false);
+                        setModalError(null);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+
+                    {needsSheetConsentRetry ? (
+                      <button
+                        type="button"
+                        disabled={isRemovingApproval}
+                        onClick={() => handleConfirmRemoveApproval(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        {isRemovingApproval ? (
+                          <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isRemovingApproval ? 'Authorizing...' : 'Authorize & Remove Approval'}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isRemovingApproval}
+                        onClick={() => handleConfirmRemoveApproval(false)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        {isRemovingApproval ? (
+                          <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isRemovingApproval ? 'Clearing Sheet...' : 'Confirm & Remove Approval'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Modal Error outside confirmation (e.g. PDF export error) */}
+            {modalError && !isConfirmingApprove && !isConfirmingUnapprove && (
+              <div className="px-5 py-2.5 bg-rose-50 border-b border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{modalError}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setModalError(null)}
+                  className="text-rose-700 hover:text-rose-950 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="overflow-y-auto p-5 bg-slate-100">
+              <div ref={syncedModalPreviewRef} className="border border-slate-200 shadow-xs">
+                {renderSyncedJoSummaryDocument(previewingSyncedJo)}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

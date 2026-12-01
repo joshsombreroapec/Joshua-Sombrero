@@ -149,9 +149,10 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             </div>
 
             <div className="pt-2">
-              <span className="text-[#334155] text-xs font-semibold block mb-1">Configured Scope:</span>
-              <div className="p-2.5 rounded-lg bg-[#0F172A] font-mono text-[11px] font-semibold text-white border border-[#CBD5E1]">
-                https://www.googleapis.com/auth/spreadsheets.readonly
+              <span className="text-[#334155] text-xs font-semibold block mb-1">Configured Scopes:</span>
+              <div className="p-2.5 rounded-lg bg-[#0F172A] font-mono text-[11px] font-semibold text-white border border-[#CBD5E1] space-y-1">
+                <div>https://www.googleapis.com/auth/spreadsheets.readonly</div>
+                <div>https://www.googleapis.com/auth/spreadsheets</div>
               </div>
             </div>
 

@@ -4,13 +4,19 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import https from 'https';
 import fs from 'fs';
+import crypto from 'crypto';
 import { parse } from 'csv-parse/sync';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const SPREADSHEET_ID = '1ejSR8lencQKuBu60ozZ99yIrP2OBU91-PmkawRNz8FM';
-const SHEET_NAME = 'DATA';
+const SHEET_NAME = 'WEBSITE';
+const DEFAULT_JO_SPREADSHEET_ID = '1pWrABJLlKYkCwarx-Q3LTtYQEBNUHb6rGUckfZD9FM8';
+const DEFAULT_NORTH_JO_SHEET_NAME = 'WebNorth';
+const DEFAULT_NORTH_JO_GID = '1343537633';
+const DEFAULT_SOUTH_JO_SHEET_NAME = 'WebSouth';
+const DEFAULT_SOUTH_JO_GID = '2002804951';
 
 function getServerConfig() {
   const args = process.argv.slice(2);
@@ -96,6 +102,7 @@ const cache: CacheState = {
 };
 
 const CACHE_TTL_MS = 60 * 1000; // 1 minute auto-sync TTL
+const JO_CACHE_TTL_MS = 15 * 1000; // 15 second real-time TTL for JO Creation sheets
 
 function fetchUrlWithRedirects(url: string, headers: Record<string, string> = {}): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -348,7 +355,7 @@ app.use(express.json());
 
 // Normalization middleware in case Vercel rewrites strip /api prefix
 app.use((req, res, next) => {
-  if (req.url.startsWith('/sheets')) {
+  if (req.url.startsWith('/sheets') || req.url.startsWith('/jo')) {
     req.url = '/api' + req.url;
   }
   next();
@@ -2008,11 +2015,3131 @@ app.use((req, res, next) => {
     }
   });
 
+  // =========================================================================
+  // PWG Documentation: JO Creation Persistence & Live Sheet Integration
+  // =========================================================================
+  const JOB_ORDERS_FILE = path.resolve(__dirname, 'data', 'job_orders.json');
+  const JO_SOURCE_CONFIG_FILE = path.resolve(__dirname, 'data', 'jo_source_config.json');
+  const JO_SHEETS_SNAPSHOT_FILE = path.resolve(__dirname, 'data', 'jo_sheets_snapshot.json');
+  const JO_APPROVALS_FILE = path.resolve(__dirname, 'data', 'jo_approvals.json');
+
+  const DEFAULT_AUTHORIZED_APPROVERS = [
+    'jmerquiado.apec@gmail.com',
+    'joshsombrero.apec@gmail.com',
+  ];
+
+  function getAuthorizedApprovers(): Set<string> {
+    const set = new Set<string>(DEFAULT_AUTHORIZED_APPROVERS);
+    const extra = String(process.env.AUTHORIZED_JO_APPROVERS || '');
+    for (const part of extra.split(',')) {
+      const normalized = part.trim().toLowerCase();
+      if (normalized && normalized.includes('@')) {
+        set.add(normalized);
+      }
+    }
+    return set;
+  }
+
+  interface PersistedJoApproval {
+    spreadsheetId: string;
+    region: JoSheetRegion;
+    joNo: string;
+    rowNumber: number;
+    targetColumn: string;
+    status: string;
+    approvedBy: string;
+    approvedAt: string;
+    syncedToGoogleSheet: boolean;
+  }
+
+  function makeJoApprovalKey(spreadsheetId: string, region: JoSheetRegion, joNo: string): string {
+    return `${spreadsheetId.trim()}::${region}::${joNo.trim().toUpperCase()}`;
+  }
+
+  function loadJoApprovals(): Record<string, PersistedJoApproval> {
+    try {
+      if (!fs.existsSync(JO_APPROVALS_FILE)) return {};
+      const raw = fs.readFileSync(JO_APPROVALS_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (err) {
+      console.warn('Could not read JO approvals file:', err);
+      return {};
+    }
+  }
+
+  function writeJoApprovalsMap(approvals: Record<string, PersistedJoApproval>): void {
+    try {
+      const dir = path.dirname(JO_APPROVALS_FILE);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(JO_APPROVALS_FILE, JSON.stringify(approvals, null, 2), 'utf-8');
+    } catch (err) {
+      console.error('Could not save JO approvals map:', err);
+    }
+  }
+
+  function saveJoApproval(entry: PersistedJoApproval): void {
+    const existing = loadJoApprovals();
+    const key = makeJoApprovalKey(entry.spreadsheetId, entry.region, entry.joNo);
+    existing[key] = entry;
+    writeJoApprovalsMap(existing);
+  }
+
+  function deleteJoApproval(spreadsheetId: string, region: JoSheetRegion, joNo: string): void {
+    const existing = loadJoApprovals();
+    const key = makeJoApprovalKey(spreadsheetId, region, joNo);
+    if (key in existing) {
+      delete existing[key];
+      writeJoApprovalsMap(existing);
+    }
+  }
+
+  function applyPersistedJoApprovals(
+    spreadsheetId: string,
+    region: JoSheetRegion,
+    records: SyncedJoRecord[]
+  ): SyncedJoRecord[] {
+    const approvals = loadJoApprovals();
+    let approvalsDirty = false;
+    const updated = records.map((rec) => {
+      const key = makeJoApprovalKey(spreadsheetId, region, rec.joNo);
+      const saved = approvals[key];
+      const existingColVal = (rec.webAppApproval || '').trim();
+      const sheetAlreadyApproved =
+        existingColVal.toUpperCase().includes('APPROVED') &&
+        !existingColVal.toUpperCase().includes('DISAPPROVED');
+
+      if (sheetAlreadyApproved) {
+        if (saved && !saved.syncedToGoogleSheet) {
+          approvals[key] = { ...saved, syncedToGoogleSheet: true };
+          approvalsDirty = true;
+        }
+        return {
+          ...rec,
+          webAppApprovalSynced: true,
+        };
+      }
+
+      if (!saved) {
+        return rec;
+      }
+
+      return {
+        ...rec,
+        webAppApproval: saved.status || 'APPROVED',
+        webAppApprovalCol: saved.targetColumn || rec.webAppApprovalCol || 'Q',
+        webAppApprovalSynced: Boolean(saved.syncedToGoogleSheet),
+      };
+    });
+
+    if (approvalsDirty) {
+      writeJoApprovalsMap(approvals);
+    }
+    return updated;
+  }
+
+  async function inspectGoogleAccessToken(token: string): Promise<{
+    valid: boolean;
+    email: string | null;
+    scopes: string[];
+    tokenError: string | null;
+  }> {
+    const [userinfoRes, tokeninfoRes] = await Promise.all([
+      fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      })
+        .then(async (resp) => {
+          const data: any = await resp.json().catch(() => ({}));
+          return { ok: resp.ok, status: resp.status, data };
+        })
+        .catch(() => null),
+      fetch(
+        `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`,
+        { signal: AbortSignal.timeout(6000) }
+      )
+        .then(async (resp) => {
+          const data: any = await resp.json().catch(() => ({}));
+          return { ok: resp.ok, status: resp.status, data };
+        })
+        .catch(() => null),
+    ]);
+
+    const emailRaw =
+      (typeof userinfoRes?.data?.email === 'string' && userinfoRes.data.email.trim()) ||
+      (typeof tokeninfoRes?.data?.email === 'string' && tokeninfoRes.data.email.trim()) ||
+      '';
+    const email = emailRaw ? emailRaw.toLowerCase() : null;
+
+    const scopeStr =
+      typeof tokeninfoRes?.data?.scope === 'string' ? tokeninfoRes.data.scope : '';
+    const scopes = scopeStr
+      .split(/\s+/)
+      .map((s: string) => s.trim())
+      .filter(Boolean);
+
+    const valid = Boolean(tokeninfoRes?.ok || userinfoRes?.ok);
+    const tokenError =
+      !valid
+        ? tokeninfoRes?.data?.error_description ||
+          tokeninfoRes?.data?.error ||
+          userinfoRes?.data?.error_description ||
+          'Google sign-in token is expired or invalid.'
+        : null;
+
+    return { valid, email, scopes, tokenError };
+  }
+
+  function sanitizeAppsScriptWebhookUrl(rawUrl: string): string | null {
+    const cleanedUrl = String(rawUrl || '')
+      .trim()
+      .replace(/^['"]+|['"]+$/g, '')
+      .trim();
+    if (!cleanedUrl || !cleanedUrl.toLowerCase().startsWith('https://')) {
+      return null;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(cleanedUrl);
+    } catch {
+      return null;
+    }
+
+    const allowedHosts = new Set(['script.google.com', 'script.googleusercontent.com']);
+    if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname.toLowerCase())) {
+      return null;
+    }
+    return parsed.toString();
+  }
+
+  let cachedServiceAccountToken: {
+    token: string;
+    clientEmail: string;
+    expiresAt: number;
+  } | null = null;
+
+  const serviceAccountHealth: {
+    clientEmail: string | null;
+    tokenOk: boolean | null;
+    sheetAccessOk: boolean | null;
+    error: string | null;
+  } = {
+    clientEmail: null,
+    tokenOk: null,
+    sheetAccessOk: null,
+    error: null,
+  };
+
+  async function getServiceAccountAccessToken(): Promise<{
+    token: string | null;
+    clientEmail: string | null;
+    error: string | null;
+  }> {
+    const rawJson = String(process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '').trim();
+    if (!rawJson || rawJson.startsWith('MY_')) {
+      serviceAccountHealth.clientEmail = null;
+      serviceAccountHealth.tokenOk = null;
+      serviceAccountHealth.sheetAccessOk = null;
+      serviceAccountHealth.error = null;
+      return { token: null, clientEmail: null, error: null };
+    }
+
+    if (cachedServiceAccountToken && Date.now() < cachedServiceAccountToken.expiresAt) {
+      return {
+        token: cachedServiceAccountToken.token,
+        clientEmail: cachedServiceAccountToken.clientEmail,
+        error: null,
+      };
+    }
+
+    try {
+      let jsonStr = rawJson;
+      if (!jsonStr.startsWith('{')) {
+        jsonStr = Buffer.from(rawJson, 'base64').toString('utf-8');
+      }
+      const creds = JSON.parse(jsonStr);
+      const clientEmail = String(creds?.client_email || '').trim();
+      const privateKey = String(creds?.private_key || '').replace(/\\n/g, '\n').trim();
+      if (!clientEmail || !privateKey) {
+        const msg = 'GOOGLE_SERVICE_ACCOUNT_JSON is missing client_email or private_key.';
+        serviceAccountHealth.clientEmail = clientEmail || null;
+        serviceAccountHealth.tokenOk = false;
+        serviceAccountHealth.error = msg;
+        return { token: null, clientEmail: clientEmail || null, error: msg };
+      }
+
+      serviceAccountHealth.clientEmail = clientEmail;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const headerB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+      const payloadB64 = Buffer.from(
+        JSON.stringify({
+          iss: clientEmail,
+          scope: 'https://www.googleapis.com/auth/spreadsheets',
+          aud: 'https://oauth2.googleapis.com/token',
+          exp: nowSec + 3600,
+          iat: nowSec,
+        })
+      ).toString('base64url');
+
+      const unsigned = `${headerB64}.${payloadB64}`;
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(unsigned);
+      signer.end();
+      const sigB64 = signer.sign(privateKey, 'base64url');
+
+      const resp = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          assertion: `${unsigned}.${sigB64}`,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!resp.ok) {
+        const errData: any = await resp.json().catch(() => ({}));
+        const msg =
+          errData?.error_description ||
+          errData?.error ||
+          `Service account token exchange failed (HTTP ${resp.status}).`;
+        serviceAccountHealth.tokenOk = false;
+        serviceAccountHealth.error = msg;
+        return { token: null, clientEmail, error: msg };
+      }
+      const tokenData: any = await resp.json().catch(() => ({}));
+      const accessToken = String(tokenData?.access_token || '').trim();
+      if (!accessToken) {
+        const msg = 'Service account token response did not include an access token.';
+        serviceAccountHealth.tokenOk = false;
+        serviceAccountHealth.error = msg;
+        return { token: null, clientEmail, error: msg };
+      }
+
+      cachedServiceAccountToken = {
+        token: accessToken,
+        clientEmail,
+        expiresAt: Date.now() + 50 * 60 * 1000,
+      };
+      serviceAccountHealth.tokenOk = true;
+      return { token: accessToken, clientEmail, error: null };
+    } catch (err) {
+      const isSyntaxErr = err instanceof SyntaxError;
+      const msg = isSyntaxErr
+        ? null
+        : err instanceof Error
+          ? err.message
+          : 'Service account authentication failed.';
+      console.warn(
+        'Service account token exchange notice:',
+        isSyntaxErr ? 'GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON' : msg
+      );
+      serviceAccountHealth.tokenOk = false;
+      serviceAccountHealth.error = msg;
+      return { token: null, clientEmail: serviceAccountHealth.clientEmail, error: msg };
+    }
+  }
+
+  function getActiveApprovalWebhookUrl(): string | null {
+    const envUrl = sanitizeAppsScriptWebhookUrl(process.env.GOOGLE_SHEETS_APPROVAL_WEBHOOK_URL || '');
+    if (envUrl) return envUrl;
+    const cfg = loadJoSourceConfig();
+    return cfg.approvalWebhookUrl ? sanitizeAppsScriptWebhookUrl(cfg.approvalWebhookUrl) : null;
+  }
+
+  async function pushApprovalViaAppsScriptWebhook(payload: {
+    spreadsheetId: string;
+    sheetName: string;
+    joNo: string;
+    rowNumber: number;
+    targetColumn: string;
+    approvedBy: string;
+    value?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const webhookUrl = getActiveApprovalWebhookUrl();
+    if (!webhookUrl) {
+      return { ok: false, error: 'Google Apps Script Web App URL is not configured.' };
+    }
+
+    try {
+      const cellValue = payload.value !== undefined ? payload.value : 'APPROVED';
+      const resp = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          value: cellValue,
+        }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12000),
+      });
+
+      const bodyText = await resp.text().catch(() => '');
+      const trimmed = bodyText.trim();
+
+      if (
+        trimmed.startsWith('<!DOCTYPE') ||
+        trimmed.startsWith('<!doctype') ||
+        trimmed.startsWith('<html') ||
+        /Sign in\s*-\s*Google Accounts/i.test(trimmed)
+      ) {
+        return {
+          ok: false,
+          error:
+            'Apps Script returned a Google login/permission HTML page. Deploy the Web App with "Execute as: Me" and "Who has access: Anyone".',
+        };
+      }
+
+      if (!resp.ok) {
+        return { ok: false, error: `Apps Script responded with HTTP ${resp.status}.` };
+      }
+
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && parsed.success === false) {
+            return {
+              ok: false,
+              error: String(parsed.error || 'Apps Script rejected the approval update.'),
+            };
+          }
+          if (parsed && parsed.success === true) {
+            return { ok: true };
+          }
+        } catch {
+          // Non-JSON text with 200 OK
+        }
+      }
+
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Apps Script approval webhook failed:', msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  type JoSheetRegion = 'NorthJO' | 'SouthJO';
+
+  interface JoSourceConfig {
+    spreadsheetId: string;
+    northSheetName: string;
+    southSheetName: string;
+    approvalWebhookUrl?: string;
+    updatedAt?: string;
+  }
+
+  interface JoSourceConfigStatus {
+    spreadsheetId: string;
+    northSheetName: string;
+    southSheetName: string;
+    matchedNorthSheet: string | null;
+    matchedSouthSheet: string | null;
+    availableTabs: string[];
+    missingTabs: string[];
+    needsAuth?: boolean;
+    syncNotice?: string | null;
+    sheetWriteConfigured?: boolean;
+    sheetWriteMethod?: 'service_account' | 'webhook' | 'none';
+    sheetWriteWarning?: string | null;
+    pendingSheetSyncCount?: number;
+  }
+
+  interface DiscoveredSheetTab {
+    name: string;
+    gid: string;
+  }
+
+  function extractSpreadsheetId(rawInput: string): string | null {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return null;
+    const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]{20,})/);
+    if (urlMatch) return urlMatch[1];
+    if (/^[a-zA-Z0-9-_]{20,}$/.test(trimmed)) return trimmed;
+    return null;
+  }
+
+  function loadJoSourceConfig(): JoSourceConfig {
+    try {
+      if (fs.existsSync(JO_SOURCE_CONFIG_FILE)) {
+        const raw = fs.readFileSync(JO_SOURCE_CONFIG_FILE, 'utf-8');
+        const parsed = JSON.parse(raw);
+        const id = extractSpreadsheetId(parsed?.spreadsheetId || '');
+        if (id) {
+          const validWebhook = parsed?.approvalWebhookUrl
+            ? sanitizeAppsScriptWebhookUrl(parsed.approvalWebhookUrl)
+            : null;
+          return {
+            spreadsheetId: id,
+            northSheetName: String(parsed?.northSheetName || DEFAULT_NORTH_JO_SHEET_NAME).trim() || DEFAULT_NORTH_JO_SHEET_NAME,
+            southSheetName: String(parsed?.southSheetName || DEFAULT_SOUTH_JO_SHEET_NAME).trim() || DEFAULT_SOUTH_JO_SHEET_NAME,
+            ...(validWebhook ? { approvalWebhookUrl: validWebhook } : {}),
+            updatedAt: parsed?.updatedAt,
+          };
+        }
+      }
+    } catch (e) {
+      console.error('Failed to read JO source config file:', e);
+    }
+    return {
+      spreadsheetId: DEFAULT_JO_SPREADSHEET_ID,
+      northSheetName: DEFAULT_NORTH_JO_SHEET_NAME,
+      southSheetName: DEFAULT_SOUTH_JO_SHEET_NAME,
+    };
+  }
+
+  function saveJoSourceConfig(cfg: JoSourceConfig): JoSourceConfig {
+    const dir = path.dirname(JO_SOURCE_CONFIG_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const existing = loadJoSourceConfig();
+    const nextWebhook =
+      cfg.approvalWebhookUrl !== undefined
+        ? sanitizeAppsScriptWebhookUrl(cfg.approvalWebhookUrl)
+        : existing.approvalWebhookUrl
+          ? sanitizeAppsScriptWebhookUrl(existing.approvalWebhookUrl)
+          : null;
+
+    const payload: JoSourceConfig = {
+      spreadsheetId: cfg.spreadsheetId,
+      northSheetName: cfg.northSheetName.trim() || DEFAULT_NORTH_JO_SHEET_NAME,
+      southSheetName: cfg.southSheetName.trim() || DEFAULT_SOUTH_JO_SHEET_NAME,
+      ...(nextWebhook ? { approvalWebhookUrl: nextWebhook } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(JO_SOURCE_CONFIG_FILE, JSON.stringify(payload, null, 2), 'utf-8');
+    return payload;
+  }
+
+  function buildJoSourceWriteMeta(spreadsheetId: string): {
+    sheetWriteConfigured: boolean;
+    sheetWriteMethod: 'service_account' | 'webhook' | 'none';
+    sheetWriteWarning: string | null;
+    pendingSheetSyncCount: number;
+  } {
+    const rawSa = String(process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '').trim();
+    const hasServiceAccountEnv = Boolean(rawSa && !rawSa.startsWith('MY_'));
+    const saVerified =
+      hasServiceAccountEnv &&
+      serviceAccountHealth.tokenOk === true &&
+      serviceAccountHealth.sheetAccessOk === true;
+    const hasWebhook = Boolean(getActiveApprovalWebhookUrl());
+
+    const sheetWriteMethod: 'service_account' | 'webhook' | 'none' = saVerified
+      ? 'service_account'
+      : hasWebhook
+        ? 'webhook'
+        : 'none';
+
+    const approvals = loadJoApprovals();
+    let pendingSheetSyncCount = 0;
+    for (const entry of Object.values(approvals)) {
+      if (
+        entry &&
+        entry.spreadsheetId === spreadsheetId &&
+        !entry.syncedToGoogleSheet
+      ) {
+        pendingSheetSyncCount++;
+      }
+    }
+
+    let sheetWriteWarning: string | null = null;
+    if (hasServiceAccountEnv && !saVerified && !hasWebhook) {
+      if (serviceAccountHealth.sheetAccessOk === false && serviceAccountHealth.clientEmail) {
+        sheetWriteWarning = `Share the JO-CONTRACT CREATION Google Sheet as Editor with ${serviceAccountHealth.clientEmail}, or sign in with Google when approving.`;
+      } else if (serviceAccountHealth.error) {
+        sheetWriteWarning = serviceAccountHealth.error;
+      }
+    }
+
+    return {
+      sheetWriteConfigured: saVerified || hasWebhook,
+      sheetWriteMethod,
+      sheetWriteWarning,
+      pendingSheetSyncCount,
+    };
+  }
+
+  function loadJoSheetsSnapshot(spreadsheetId: string): {
+    northJo: SyncedJoRecord[];
+    southJo: SyncedJoRecord[];
+    lastFetched: number;
+  } | null {
+    try {
+      if (!fs.existsSync(JO_SHEETS_SNAPSHOT_FILE)) return null;
+      const raw = fs.readFileSync(JO_SHEETS_SNAPSHOT_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (
+        parsed?.spreadsheetId === spreadsheetId &&
+        Array.isArray(parsed?.northJo) &&
+        Array.isArray(parsed?.southJo) &&
+        (parsed.northJo.length > 0 || parsed.southJo.length > 0)
+      ) {
+        return {
+          northJo: parsed.northJo,
+          southJo: parsed.southJo,
+          lastFetched: Number(parsed.lastFetched) || Date.now(),
+        };
+      }
+    } catch {
+      // Ignore corrupt snapshot
+    }
+    return null;
+  }
+
+  function saveJoSheetsSnapshot(
+    spreadsheetId: string,
+    northJo: SyncedJoRecord[],
+    southJo: SyncedJoRecord[],
+    lastFetched: number
+  ) {
+    try {
+      const dir = path.dirname(JO_SHEETS_SNAPSHOT_FILE);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(
+        JO_SHEETS_SNAPSHOT_FILE,
+        JSON.stringify({ spreadsheetId, northJo, southJo, lastFetched }, null, 2),
+        'utf-8'
+      );
+    } catch (e) {
+      console.error('Failed to persist JO sheets snapshot:', e);
+    }
+  }
+
+  async function discoverSpreadsheetTabs(
+    spreadsheetId: string,
+    authToken?: string
+  ): Promise<{ tabs: DiscoveredSheetTab[]; needsAuth: boolean }> {
+    // 0. Fast-path for the dedicated JO-CONTRACT CREATION spreadsheet (WebNorth & WebSouth)
+    if (spreadsheetId === DEFAULT_JO_SPREADSHEET_ID && !authToken) {
+      return {
+        tabs: [
+          { name: DEFAULT_NORTH_JO_SHEET_NAME, gid: DEFAULT_NORTH_JO_GID },
+          { name: DEFAULT_SOUTH_JO_SHEET_NAME, gid: DEFAULT_SOUTH_JO_GID },
+        ],
+        needsAuth: false,
+      };
+    }
+
+    // 1. Prefer Google Sheets API v4 metadata when authenticated (fast ~300ms & supports private sheets)
+    if (authToken) {
+      try {
+        const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+          spreadsheetId
+        )}?fields=sheets.properties(sheetId,title)`;
+        const resp = await fetch(metaUrl, {
+          headers: { Authorization: `Bearer ${authToken}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (resp.ok) {
+          const data: any = await resp.json();
+          const tabs: DiscoveredSheetTab[] = Array.isArray(data?.sheets)
+            ? data.sheets
+                .map((s: any) => ({
+                  name: String(s?.properties?.title || '').trim(),
+                  gid: String(s?.properties?.sheetId ?? ''),
+                }))
+                .filter((t: DiscoveredSheetTab) => Boolean(t.name))
+            : [];
+          if (tabs.length > 0) return { tabs, needsAuth: false };
+        } else if (resp.status === 401 || resp.status === 403) {
+          if (spreadsheetId === DEFAULT_JO_SPREADSHEET_ID) {
+            return {
+              tabs: [
+                { name: DEFAULT_NORTH_JO_SHEET_NAME, gid: DEFAULT_NORTH_JO_GID },
+                { name: DEFAULT_SOUTH_JO_SHEET_NAME, gid: DEFAULT_SOUTH_JO_GID },
+              ],
+              needsAuth: true,
+            };
+          }
+          return { tabs: [], needsAuth: true };
+        }
+      } catch {
+        // Fall through to lightweight /edit discovery
+      }
+    }
+
+    // 2. Fast /edit HTML metadata discovery (~500ms even on 17-tab workbooks where /htmlview times out)
+    try {
+      const editUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        spreadsheetId
+      )}/edit`;
+      const resp = await fetch(editUrl, {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'Mozilla/5.0 GoogleSheetsViewer/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (
+        resp.status === 401 ||
+        resp.status === 403 ||
+        (resp.url && resp.url.includes('accounts.google.com'))
+      ) {
+        return { tabs: [], needsAuth: true };
+      }
+
+      if (resp.ok) {
+        const html = await resp.text();
+        // Parse tabs FIRST — public /edit pages contain a "Sign in" button link in their toolbar,
+        // so never check for ServiceLogin substring before extracting real sheet tabs!
+        const tabs: DiscoveredSheetTab[] = [];
+        const seen = new Set<string>();
+        const editRegex =
+          /\[21350203,"\[\d+,\d+,\\"(\d+)\\",\[\{\\"1\\":\[\[0,0,\\"((?:[^"\\]|\\.)*?)\\"\]/g;
+        let match: RegExpExecArray | null;
+        while ((match = editRegex.exec(html)) !== null) {
+          const gid = match[1];
+          const rawName = match[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+          const key = `${rawName.toLowerCase()}::${gid}`;
+          if (rawName && !seen.has(key)) {
+            seen.add(key);
+            tabs.push({ name: rawName, gid });
+          }
+        }
+        if (tabs.length > 0) {
+          return { tabs, needsAuth: false };
+        }
+        if (/<title>\s*Sign in\s*-\s*Google Accounts\s*<\/title>/i.test(html)) {
+          return { tabs: [], needsAuth: true };
+        }
+      }
+    } catch {
+      // Fall through to bounded /htmlview fallback
+    }
+
+    // 3. Fallback: bounded /htmlview discovery (6s timeout)
+    try {
+      const htmlUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        spreadsheetId
+      )}/htmlview`;
+      const resp = await fetch(htmlUrl, {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'Mozilla/5.0 GoogleSheetsViewer/1.0' },
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (
+        resp.status === 401 ||
+        resp.status === 403 ||
+        (resp.url && resp.url.includes('accounts.google.com'))
+      ) {
+        return { tabs: [], needsAuth: true };
+      }
+
+      if (resp.ok) {
+        const html = await resp.text();
+        const tabs: DiscoveredSheetTab[] = [];
+        const seen = new Set<string>();
+        const regex =
+          /items\.push\(\{name:\s*"((?:[^"\\]|\\.)*)"\s*,\s*pageUrl:\s*"(?:[^"\\]|\\.)*"\s*,\s*gid:\s*"(\d+)"/g;
+        let match: RegExpExecArray | null;
+        while ((match = regex.exec(html)) !== null) {
+          const rawName = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+          const gid = match[2];
+          const key = `${rawName.toLowerCase()}::${gid}`;
+          if (rawName && !seen.has(key)) {
+            seen.add(key);
+            tabs.push({ name: rawName, gid });
+          }
+        }
+        if (tabs.length > 0) {
+          return { tabs, needsAuth: false };
+        }
+        if (/<title>\s*Sign in\s*-\s*Google Accounts\s*<\/title>/i.test(html)) {
+          return { tabs: [], needsAuth: true };
+        }
+      }
+    } catch {
+      // Ignore timeout
+    }
+
+    // 4. Known default JO-CONTRACT CREATION sheet tabs fallback
+    if (spreadsheetId === DEFAULT_JO_SPREADSHEET_ID) {
+      return {
+        tabs: [
+          { name: DEFAULT_NORTH_JO_SHEET_NAME, gid: DEFAULT_NORTH_JO_GID },
+          { name: DEFAULT_SOUTH_JO_SHEET_NAME, gid: DEFAULT_SOUTH_JO_GID },
+        ],
+        needsAuth: false,
+      };
+    }
+
+    return { tabs: [], needsAuth: false };
+  }
+
+  function findMatchingTab(
+    tabs: DiscoveredSheetTab[],
+    candidateNames: string[]
+  ): DiscoveredSheetTab | null {
+    const normalizedCandidates = candidateNames
+      .map((n) => String(n || '').trim().toLowerCase())
+      .filter(Boolean);
+
+    for (const candidate of normalizedCandidates) {
+      const exact = tabs.find((t) => t.name.trim().toLowerCase() === candidate);
+      if (exact) return exact;
+    }
+    return null;
+  }
+
+  interface SyncedJoRecord {
+    id: string;
+    region: JoSheetRegion;
+    rowNumber: number;
+    site: string;
+    projectName: string;
+    contractor: string;
+    budgetRef: string;
+    joDate: string;
+    dateApproved: string;
+    joNo: string;
+    contractRef: string;
+    noOfUnits: number;
+    energized: number;
+    ongoing: number;
+    percentage: number;
+    date100: string;
+    totalPendingOldJo: number;
+    remarks: string;
+    joshValidation: string;
+    engrOtanApproval: string;
+    webAppApproval: string;
+    webAppApprovalCol: string;
+    webAppApprovalSynced?: boolean;
+  }
+
+  interface JoSheetsCacheState {
+    spreadsheetId: string;
+    northJo: SyncedJoRecord[];
+    southJo: SyncedJoRecord[];
+    sourceConfig: JoSourceConfigStatus;
+    lastFetched: number;
+    isFetching: boolean;
+    error: string | null;
+  }
+
+  const initialJoCfg = loadJoSourceConfig();
+  const joSheetsCache: JoSheetsCacheState = {
+    spreadsheetId: initialJoCfg.spreadsheetId,
+    northJo: [],
+    southJo: [],
+    sourceConfig: {
+      spreadsheetId: initialJoCfg.spreadsheetId,
+      northSheetName: initialJoCfg.northSheetName,
+      southSheetName: initialJoCfg.southSheetName,
+      matchedNorthSheet: null,
+      matchedSouthSheet: null,
+      availableTabs: [],
+      missingTabs: [],
+      needsAuth: false,
+      ...buildJoSourceWriteMeta(initialJoCfg.spreadsheetId),
+    },
+    lastFetched: 0,
+    isFetching: false,
+    error: null,
+  };
+
+  function extractJoSequence(joStr: string): number {
+    if (!joStr) return 0;
+    const m = String(joStr).trim().match(/(\d{3,5})\s*$/);
+    return m ? parseInt(m[1], 10) : 0;
+  }
+
+  function parseJoCountValue(rawVal: string, fallback = 0): number {
+    const str = String(rawVal || '').trim();
+    if (!str) return fallback;
+    // Handle Google Sheets numeric values accidentally formatted as 1899/1900 dates (e.g., 12/31/1899 = 1, 1/2/1900 = 3)
+    const epochDateMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(1899|1900)(?:\s+.*)?$/);
+    if (epochDateMatch) {
+      const m = parseInt(epochDateMatch[1], 10);
+      const d = parseInt(epochDateMatch[2], 10);
+      const y = parseInt(epochDateMatch[3], 10);
+      const serial = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(1899, 11, 30)) / 86400000);
+      if (serial >= 0 && serial <= 5000) return serial;
+    }
+    const cleaned = str.replace(/,/g, '').replace(/%$/, '').trim();
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? Math.max(0, Math.round(num)) : fallback;
+  }
+
+  function parseJoPercentage(rawVal: string, energized: number, totalUnits: number): number {
+    const str = String(rawVal || '').trim();
+    if (str) {
+      const isPercentStr = str.includes('%');
+      const cleaned = str.replace(/%/g, '').replace(/,/g, '').trim();
+      const num = Number(cleaned);
+      if (Number.isFinite(num)) {
+        if (!isPercentStr && num > 0 && num <= 1) {
+          return Number((num * 100).toFixed(1));
+        }
+        return Number(num.toFixed(1));
+      }
+    }
+    if (totalUnits > 0) {
+      return Number(((energized / totalUnits) * 100).toFixed(1));
+    }
+    return 0;
+  }
+
+  function buildSiteCodeToProjectMap(records: SheetRecord[]): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const r of records) {
+      const code = (r.projectCode || '').trim().toUpperCase();
+      const proj = (r.project || '').trim();
+      if (code && proj && !map.has(code)) {
+        map.set(code, proj);
+      }
+    }
+    return map;
+  }
+
+  function columnIndexToLetter(colIdx: number): string {
+    let n = colIdx + 1;
+    let letters = '';
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      letters = String.fromCharCode(65 + rem) + letters;
+      n = Math.floor((n - 1) / 26);
+    }
+    return letters;
+  }
+
+  function formatSheetRange(sheetName: string, cellRange?: string): string {
+    const clean = String(sheetName || '').trim().replace(/'/g, "''");
+    return cellRange ? `'${clean}'!${cellRange}` : `'${clean}'`;
+  }
+
+  async function fetchJoSheetTab(
+    spreadsheetId: string,
+    region: JoSheetRegion,
+    matchedTab: DiscoveredSheetTab | null,
+    siteMap: Map<string, string>,
+    authToken?: string
+  ): Promise<{ records: SyncedJoRecord[]; timedOut: boolean; authError: boolean; apiError?: string }> {
+    if (!matchedTab) {
+      return { records: [], timedOut: false, authError: false };
+    }
+
+    let rows: string[][] = [];
+    let timedOut = false;
+    let authError = false;
+    let apiError: string | undefined;
+
+    // 1. Primary path when token available: Google Sheets API v4 (fast & always real-time)
+    if (authToken) {
+      try {
+        const range = encodeURIComponent(formatSheetRange(matchedTab.name));
+        const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+          spreadsheetId
+        )}/values/${range}`;
+        const apiResp = await fetch(apiUrl, {
+          headers: { Authorization: `Bearer ${authToken}` },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (apiResp.status === 401 || apiResp.status === 403) {
+          authError = true;
+          const errJson: any = await apiResp.json().catch(() => ({}));
+          apiError = errJson?.error?.message || `HTTP ${apiResp.status}`;
+        } else if (apiResp.ok) {
+          const parsed: any = await apiResp.json();
+          if (Array.isArray(parsed.values) && parsed.values.length > 1) {
+            rows = parsed.values.map((r: any[]) =>
+              r.map((c) => (c !== undefined && c !== null ? String(c) : ''))
+            );
+          }
+        }
+      } catch (err: any) {
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          timedOut = true;
+        }
+      }
+    }
+
+    // 2. Public CSV export (automatic, no login required; skip if OAuth token itself was rejected)
+    if (rows.length === 0 && !authError && matchedTab.gid) {
+      try {
+        const exportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+          spreadsheetId
+        )}/export?format=csv&gid=${encodeURIComponent(matchedTab.gid)}`;
+        const csvResp = await fetch(exportUrl, {
+          redirect: 'follow',
+          headers: { 'User-Agent': 'Mozilla/5.0 GoogleSheetsViewer/1.0' },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (
+          csvResp.status === 401 ||
+          csvResp.status === 403 ||
+          (csvResp.url && csvResp.url.includes('accounts.google.com'))
+        ) {
+          authError = true;
+        } else if (csvResp.ok) {
+          const csvText = await csvResp.text();
+          if (
+            !csvText.trim().startsWith('<!DOCTYPE') &&
+            !csvText.trim().startsWith('<html')
+          ) {
+            rows = parse(csvText, {
+              relax_column_count: true,
+              skip_empty_lines: false,
+            }) as string[][];
+          } else {
+            authError = true;
+          }
+        }
+      } catch (err: any) {
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          timedOut = true;
+        }
+      }
+    }
+
+    if (rows.length <= 1) return { records: [], timedOut, authError };
+
+    // Locate the header row (handles sheets with a title/group row above headers)
+    let headerRowIndex = 0;
+    for (let r = 0; r < Math.min(rows.length, 5); r++) {
+      const normalized = rows[r].map((h) =>
+        String(h || '').trim().toUpperCase().replace(/\s+/g, ' ')
+      );
+      if (
+        normalized.some((h) => h === 'JO NO' || h === 'JO NUMBER' || h === 'CONTRACTOR' || h === 'SITE')
+      ) {
+        headerRowIndex = r;
+        break;
+      }
+    }
+
+    const headerRow = rows[headerRowIndex].map((h) =>
+      String(h || '').trim().toUpperCase().replace(/\s+/g, ' ')
+    );
+    const findCol = (aliases: string[]): number => {
+      for (const alias of aliases) {
+        const idx = headerRow.findIndex((h) => h === alias);
+        if (idx !== -1) return idx;
+      }
+      for (const alias of aliases) {
+        const idx = headerRow.findIndex((h) => h.includes(alias));
+        if (idx !== -1) return idx;
+      }
+      return -1;
+    };
+
+    const idxSite = findCol(['SITE', 'PROJECT CODE']);
+    const idxProject = findCol(['PROJECT NAME', 'PROJECT']);
+    const idxContractor = findCol(['CONTRACTOR']);
+    const idxBudgetRef = findCol(['BUDGET REF', 'BUDGET']);
+    const idxJoDate = findCol(['JO DATE']);
+    const idxDateApproved = findCol(['DATE APPROVED', 'DATE APPROVE']);
+    const idxJoNo = findCol(['JO NO', 'JO NUMBER']);
+    const idxContractRef = findCol(['CONTRACT REF']);
+    const idxNoOfUnits = findCol(['NO OF UNITS', 'NO. OF UNITS', 'UNITS']);
+    const idxEnergized = findCol(['ENERGIZED']);
+    const idxOngoing = findCol(['ONGOING']);
+    const idxPercentage = findCol(['PERCENTAGE', '%']);
+    const idxDate100 = findCol(['DATE 100%']);
+    const idxPendingOldJo = findCol(['TOTAL PENDING FOR OLD JO', 'PENDING FOR OLD JO']);
+    const idxRemarks = findCol(['REMARKS']);
+    const idxJoshVal = findCol(['JOSH VALIDATION', 'VALIDATION']);
+    const idxEngrOtan = findCol(['ENGR OTAN APPROVAL', 'ENGR. OTAN APPROVAL', 'OTAN APPROVAL']);
+    const idxExplicitWebApp = findCol(['WEB APP APPROVAL']);
+    // Column Q (strictly beside ENGR OTAN APPROVAL, never mutating original columns)
+    const idxWebAppApproval =
+      idxExplicitWebApp !== -1
+        ? idxExplicitWebApp
+        : idxEngrOtan !== -1
+          ? idxEngrOtan + 1
+          : 16;
+    const webAppApprovalCol = columnIndexToLetter(idxWebAppApproval);
+
+    const getCell = (row: string[], idx: number): string => {
+      if (idx < 0 || idx >= row.length) return '';
+      return String(row[idx] ?? '').trim();
+    };
+
+    const result: SyncedJoRecord[] = [];
+    for (let i = headerRowIndex + 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || row.every((c) => String(c || '').trim() === '')) continue;
+
+      const rawSite = getCell(row, idxSite);
+      const rawProject = getCell(row, idxProject);
+      const site = rawSite || rawProject;
+      const contractor = getCell(row, idxContractor);
+      const joNo = getCell(row, idxJoNo);
+      const budgetRef = getCell(row, idxBudgetRef);
+
+      if (!site && !joNo && !contractor && !budgetRef) continue;
+
+      const energized = parseJoCountValue(getCell(row, idxEnergized), 0);
+      const ongoing = parseJoCountValue(getCell(row, idxOngoing), 0);
+      const rawNoOfUnits = parseJoCountValue(getCell(row, idxNoOfUnits), 0);
+      const noOfUnits = rawNoOfUnits > 0 ? rawNoOfUnits : energized + ongoing;
+      const percentage = parseJoPercentage(getCell(row, idxPercentage), energized, noOfUnits);
+      const totalPendingOldJo = parseJoCountValue(getCell(row, idxPendingOldJo), 0);
+
+      result.push({
+        id: `${region}-${i + 1}-${joNo || site}`,
+        region,
+        rowNumber: i + 1,
+        site,
+        projectName: rawProject || siteMap.get(site.toUpperCase()) || site,
+        contractor,
+        budgetRef,
+        joDate: getCell(row, idxJoDate),
+        dateApproved: getCell(row, idxDateApproved),
+        joNo,
+        contractRef: getCell(row, idxContractRef),
+        noOfUnits,
+        energized,
+        ongoing,
+        percentage,
+        date100: getCell(row, idxDate100),
+        totalPendingOldJo,
+        remarks: getCell(row, idxRemarks),
+        joshValidation: getCell(row, idxJoshVal),
+        engrOtanApproval: getCell(row, idxEngrOtan),
+        webAppApproval: getCell(row, idxWebAppApproval),
+        webAppApprovalCol,
+      });
+    }
+
+    return { records: result, timedOut: false, authError: false };
+  }
+
+  let joSheetsInFlight: Promise<{
+    spreadsheetId: string;
+    northJo: SyncedJoRecord[];
+    southJo: SyncedJoRecord[];
+    sourceConfig: JoSourceConfigStatus;
+    lastFetched: number;
+  }> | null = null;
+
+  async function ensureJoSheetsCache(
+    authToken?: string,
+    forceRefresh = false
+  ): Promise<{
+    spreadsheetId: string;
+    northJo: SyncedJoRecord[];
+    southJo: SyncedJoRecord[];
+    sourceConfig: JoSourceConfigStatus;
+    lastFetched: number;
+  }> {
+    const activeCfg = loadJoSourceConfig();
+    const now = Date.now();
+    const configChanged =
+      joSheetsCache.spreadsheetId !== activeCfg.spreadsheetId ||
+      joSheetsCache.sourceConfig.northSheetName !== activeCfg.northSheetName ||
+      joSheetsCache.sourceConfig.southSheetName !== activeCfg.southSheetName;
+
+    // Seed from disk snapshot on cold start if available so reloads are instant
+    if (joSheetsCache.lastFetched === 0 && !configChanged) {
+      const snap = loadJoSheetsSnapshot(activeCfg.spreadsheetId);
+      if (snap) {
+        joSheetsCache.northJo = snap.northJo;
+        joSheetsCache.southJo = snap.southJo;
+        joSheetsCache.sourceConfig.matchedNorthSheet = activeCfg.northSheetName;
+        joSheetsCache.sourceConfig.matchedSouthSheet = activeCfg.southSheetName;
+        joSheetsCache.lastFetched = snap.lastFetched;
+      }
+    }
+
+    const isFresh =
+      !configChanged &&
+      joSheetsCache.lastFetched > 0 &&
+      now - joSheetsCache.lastFetched < JO_CACHE_TTL_MS &&
+      (!authToken || (!joSheetsCache.sourceConfig.needsAuth && (joSheetsCache.northJo.length > 0 || joSheetsCache.southJo.length > 0)));
+
+    if (!forceRefresh && isFresh) {
+      const mergedNorth = applyPersistedJoApprovals(
+        joSheetsCache.spreadsheetId,
+        'NorthJO',
+        joSheetsCache.northJo
+      );
+      const mergedSouth = applyPersistedJoApprovals(
+        joSheetsCache.spreadsheetId,
+        'SouthJO',
+        joSheetsCache.southJo
+      );
+      const freshSourceConfig: JoSourceConfigStatus = {
+        ...joSheetsCache.sourceConfig,
+        ...buildJoSourceWriteMeta(joSheetsCache.spreadsheetId),
+      };
+      joSheetsCache.sourceConfig = freshSourceConfig;
+      return {
+        spreadsheetId: joSheetsCache.spreadsheetId,
+        northJo: mergedNorth,
+        southJo: mergedSouth,
+        sourceConfig: freshSourceConfig,
+        lastFetched: joSheetsCache.lastFetched,
+      };
+    }
+
+    // Deduplicate concurrent requests cleanly
+    if (joSheetsInFlight && !forceRefresh && !authToken && !configChanged) {
+      return joSheetsInFlight;
+    }
+
+    const runSync = async () => {
+      joSheetsCache.isFetching = true;
+      try {
+        // Never block JO Creation waiting on the 11MB main WEBSITE cache
+        const siteMap = buildSiteCodeToProjectMap(cache.records);
+
+        // If user has no OAuth token, attempt service account token for fast API v4 reads & health check
+        let effectiveReadToken = authToken;
+        let usedServiceAccountForRead = false;
+        if (!effectiveReadToken) {
+          const saRes = await getServiceAccountAccessToken();
+          if (saRes.token) {
+            effectiveReadToken = saRes.token;
+            usedServiceAccountForRead = true;
+          }
+        }
+
+        const { tabs, needsAuth: discoveryNeedsAuth } = await discoverSpreadsheetTabs(
+          activeCfg.spreadsheetId,
+          effectiveReadToken
+        );
+
+        const matchedNorth = findMatchingTab(tabs, [
+          activeCfg.northSheetName,
+          'WebNorth',
+          'NorthJO',
+        ]);
+        const matchedSouth = findMatchingTab(tabs, [
+          activeCfg.southSheetName,
+          'WebSouth',
+          'SouthJO',
+        ]);
+
+        const missingTabs: string[] = [];
+        if (!matchedNorth) missingTabs.push(activeCfg.northSheetName);
+        if (!matchedSouth) missingTabs.push(activeCfg.southSheetName);
+
+        const [northRes, southRes] = await Promise.all([
+          fetchJoSheetTab(activeCfg.spreadsheetId, 'NorthJO', matchedNorth, siteMap, effectiveReadToken),
+          fetchJoSheetTab(activeCfg.spreadsheetId, 'SouthJO', matchedSouth, siteMap, effectiveReadToken),
+        ]);
+
+        const anyTimedOut = northRes.timedOut || southRes.timedOut;
+        const anyAuthError = discoveryNeedsAuth || northRes.authError || southRes.authError;
+        const fetchedAnyData = northRes.records.length > 0 || southRes.records.length > 0;
+
+        if (usedServiceAccountForRead) {
+          if (fetchedAnyData && !northRes.authError && !southRes.authError) {
+            serviceAccountHealth.sheetAccessOk = true;
+            serviceAccountHealth.error = null;
+          } else if (anyAuthError) {
+            serviceAccountHealth.sheetAccessOk = false;
+            serviceAccountHealth.error =
+              northRes.apiError ||
+              southRes.apiError ||
+              'Service account does not have permission on this Google Sheet.';
+          }
+        }
+
+        let finalNorth = northRes.records;
+        let finalSouth = southRes.records;
+        let syncNotice: string | null = null;
+        let needsAuth = anyAuthError;
+
+        // If public unauthenticated export timed out on this large multi-tab workbook,
+        // keep any previously synced snapshot and guide user to Sign in with Google for fast API v4 sync
+        if (!fetchedAnyData && anyTimedOut) {
+          const snap =
+            !configChanged && (joSheetsCache.northJo.length > 0 || joSheetsCache.southJo.length > 0)
+              ? { northJo: joSheetsCache.northJo, southJo: joSheetsCache.southJo }
+              : loadJoSheetsSnapshot(activeCfg.spreadsheetId);
+
+          if (snap) {
+            finalNorth = snap.northJo;
+            finalSouth = snap.southJo;
+          }
+          if (!authToken) {
+            needsAuth = true;
+            syncNotice =
+              'Google Sheets public CSV export is timing out on this large multi-tab workbook. Sign in with Google to sync WebNorth and WebSouth directly via the Google Sheets API.';
+          } else {
+            syncNotice =
+              'Google Sheets took too long to respond. Please click Refresh or try again in a moment.';
+          }
+        } else if (!fetchedAnyData && anyAuthError) {
+          syncNotice =
+            'Sign in with Google to load WebNorth and WebSouth from this Google Sheet.';
+        }
+
+        finalNorth = applyPersistedJoApprovals(activeCfg.spreadsheetId, 'NorthJO', finalNorth);
+        finalSouth = applyPersistedJoApprovals(activeCfg.spreadsheetId, 'SouthJO', finalSouth);
+
+        const sourceConfig: JoSourceConfigStatus = {
+          spreadsheetId: activeCfg.spreadsheetId,
+          northSheetName: activeCfg.northSheetName,
+          southSheetName: activeCfg.southSheetName,
+          matchedNorthSheet: matchedNorth?.name || null,
+          matchedSouthSheet: matchedSouth?.name || null,
+          availableTabs: tabs.map((t) => t.name),
+          missingTabs,
+          needsAuth,
+          syncNotice,
+          ...buildJoSourceWriteMeta(activeCfg.spreadsheetId),
+        };
+
+        joSheetsCache.spreadsheetId = activeCfg.spreadsheetId;
+        joSheetsCache.northJo = finalNorth;
+        joSheetsCache.southJo = finalSouth;
+        joSheetsCache.sourceConfig = sourceConfig;
+        joSheetsCache.lastFetched = Date.now();
+        joSheetsCache.error = null;
+
+        if (fetchedAnyData) {
+          saveJoSheetsSnapshot(
+            activeCfg.spreadsheetId,
+            finalNorth,
+            finalSouth,
+            joSheetsCache.lastFetched
+          );
+        }
+
+        return {
+          spreadsheetId: joSheetsCache.spreadsheetId,
+          northJo: joSheetsCache.northJo,
+          southJo: joSheetsCache.southJo,
+          sourceConfig: joSheetsCache.sourceConfig,
+          lastFetched: joSheetsCache.lastFetched,
+        };
+      } catch (err: any) {
+        joSheetsCache.error = err.message || 'Failed to sync JO sheets';
+        if (joSheetsCache.lastFetched > 0) {
+          return {
+            spreadsheetId: joSheetsCache.spreadsheetId,
+            northJo: joSheetsCache.northJo,
+            southJo: joSheetsCache.southJo,
+            sourceConfig: {
+              ...joSheetsCache.sourceConfig,
+              ...buildJoSourceWriteMeta(joSheetsCache.spreadsheetId),
+            },
+            lastFetched: joSheetsCache.lastFetched,
+          };
+        }
+        throw err;
+      } finally {
+        joSheetsCache.isFetching = false;
+        joSheetsInFlight = null;
+      }
+    };
+
+    joSheetsInFlight = runSync();
+    return joSheetsInFlight;
+  }
+
+  // Warm up JO Creation sheets cache in the background on startup
+  ensureJoSheetsCache().catch((err) => {
+    console.warn('Initial JO Creation warm-up notice:', err.message);
+  });
+
+  function computeJoSheetsSummary(northJo: SyncedJoRecord[], southJo: SyncedJoRecord[]) {
+    const all = [...northJo, ...southJo];
+    const sitesSet = new Set<string>();
+    const contractorsSet = new Set<string>();
+    const validationsSet = new Set<string>();
+    const approvalsSet = new Set<string>();
+
+    let totalUnits = 0;
+    let totalEnergized = 0;
+    let totalOngoing = 0;
+    let approvedCount = 0;
+    let forClarificationCount = 0;
+    let proceedForApprovalCount = 0;
+    let pendingApprovalCount = 0;
+    let northMaxSeq = 0;
+    let southMaxSeq = 0;
+
+    for (const r of northJo) {
+      const seq = extractJoSequence(r.joNo);
+      if (seq > northMaxSeq) northMaxSeq = seq;
+    }
+    for (const r of southJo) {
+      const seq = extractJoSequence(r.joNo);
+      if (seq > southMaxSeq) southMaxSeq = seq;
+    }
+
+    for (const r of all) {
+      totalUnits += r.noOfUnits;
+      totalEnergized += r.energized;
+      totalOngoing += r.ongoing;
+
+      if (r.site) sitesSet.add(r.site);
+      if (r.contractor) contractorsSet.add(r.contractor);
+      if (r.joshValidation) validationsSet.add(r.joshValidation);
+      if (r.engrOtanApproval) approvalsSet.add(r.engrOtanApproval);
+
+      const approvalUpper = r.engrOtanApproval.toUpperCase();
+      const valUpper = r.joshValidation.toUpperCase();
+
+      if (approvalUpper.includes('APPROVED')) {
+        approvedCount++;
+      } else {
+        pendingApprovalCount++;
+      }
+
+      if (valUpper.includes('CLARIFICATION')) {
+        forClarificationCount++;
+      } else if (valUpper.includes('PROCEED')) {
+        proceedForApprovalCount++;
+      }
+    }
+
+    return {
+      totalJos: all.length,
+      northCount: northJo.length,
+      southCount: southJo.length,
+      totalUnits,
+      totalEnergized,
+      totalOngoing,
+      approvedCount,
+      forClarificationCount,
+      proceedForApprovalCount,
+      pendingApprovalCount,
+      northMaxSeq,
+      southMaxSeq,
+      distinctSites: Array.from(sitesSet).sort(),
+      distinctContractors: Array.from(contractorsSet).sort(),
+      distinctValidations: Array.from(validationsSet).sort(),
+      distinctApprovals: Array.from(approvalsSet).sort(),
+    };
+  }
+
+  interface StoredJobOrderUnit {
+    id: string;
+    sheetRecordId?: number;
+    block: string;
+    lot: string;
+    unitsStatus?: string;
+    pwgUpdates?: string;
+    unitCost: number;
+    notes?: string;
+  }
+
+  interface StoredJobOrder {
+    id: string;
+    joNumber: string;
+    joDate: string;
+    targetCompletionDate: string;
+    project: string;
+    projectCode: string;
+    developer: string;
+    areaSpe: string;
+    region?: JoSheetRegion;
+    budgetRef?: string;
+    contractRef?: string;
+    incharge: string;
+    contractor: string;
+    scopeOfWork: string;
+    priority: 'Standard' | 'Priority Move-In';
+    status: 'Draft' | 'For Approval' | 'Awarded' | 'Completed' | 'Cancelled';
+    preparedBy: string;
+    checkedBy: string;
+    approvedBy: string;
+    remarks: string;
+    units: StoredJobOrderUnit[];
+    totalUnits: number;
+    totalAmount: number;
+    createdAt: string;
+    updatedAt: string;
+  }
+
+  function loadJobOrders(): StoredJobOrder[] {
+    try {
+      if (fs.existsSync(JOB_ORDERS_FILE)) {
+        const raw = fs.readFileSync(JOB_ORDERS_FILE, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.jobOrders)) {
+          return parsed.jobOrders;
+        }
+      }
+    } catch (e) {
+      console.error('Failed to read job orders file:', e);
+    }
+    return [];
+  }
+
+  function saveJobOrders(jobOrders: StoredJobOrder[]) {
+    try {
+      const dir = path.dirname(JOB_ORDERS_FILE);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(
+        JOB_ORDERS_FILE,
+        JSON.stringify({ updatedAt: new Date().toISOString(), jobOrders }, null, 2),
+        'utf-8'
+      );
+    } catch (e) {
+      console.error('Failed to save job orders file:', e);
+      throw new Error('Failed to persist Job Order to storage');
+    }
+  }
+
+  // API Route: Synced JO Creation Google Sheet Tabs (WebNorth & WebSouth / configured source)
+  app.get('/api/jo/sheets', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const forceRefresh = req.query.refresh === 'true';
+      const { spreadsheetId, northJo, southJo, sourceConfig, lastFetched } =
+        await ensureJoSheetsCache(token, forceRefresh);
+      const records = [...northJo, ...southJo];
+      const summary = computeJoSheetsSummary(northJo, southJo);
+
+      res.json({
+        success: true,
+        spreadsheetId,
+        northJo,
+        southJo,
+        records,
+        summary,
+        sourceConfig,
+        lastSynced: new Date(lastFetched).toISOString(),
+      });
+    } catch (err: any) {
+      console.error('JO sheets sync error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to sync JO Creation sheets',
+      });
+    }
+  });
+
+  // API Route: Force Refresh JO Creation Sheets
+  app.post('/api/jo/sheets/refresh', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const { spreadsheetId, northJo, southJo, sourceConfig, lastFetched } =
+        await ensureJoSheetsCache(token, true);
+      const records = [...northJo, ...southJo];
+      const summary = computeJoSheetsSummary(northJo, southJo);
+
+      res.json({
+        success: true,
+        spreadsheetId,
+        northJo,
+        southJo,
+        records,
+        summary,
+        sourceConfig,
+        lastSynced: new Date(lastFetched).toISOString(),
+      });
+    } catch (err: any) {
+      console.error('JO sheets refresh error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to refresh JO Creation sheets',
+      });
+    }
+  });
+
+  // API Route: Connect / Switch JO Creation Google Sheet Data Source (e.g., WebNorth & WebSouth)
+  app.post('/api/jo/source', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const body = req.body || {};
+      const spreadsheetId = extractSpreadsheetId(body.spreadsheetUrlOrId || body.spreadsheetId || '');
+      if (!spreadsheetId) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please enter a valid Google Sheets URL or Spreadsheet ID.',
+        });
+      }
+
+      const northSheetName =
+        String(body.northSheetName || DEFAULT_NORTH_JO_SHEET_NAME).trim() ||
+        DEFAULT_NORTH_JO_SHEET_NAME;
+      const southSheetName =
+        String(body.southSheetName || DEFAULT_SOUTH_JO_SHEET_NAME).trim() ||
+        DEFAULT_SOUTH_JO_SHEET_NAME;
+
+      const { tabs, needsAuth } = await discoverSpreadsheetTabs(spreadsheetId, token);
+      if (needsAuth) {
+        return res.status(401).json({
+          success: false,
+          needsAuth: true,
+          error:
+            'This Google Sheet is private. Please sign in with Google (or share it as "Anyone with the link can view") to sync WebNorth and WebSouth.',
+        });
+      }
+
+      if (tabs.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error:
+            'Could not read sheet tabs from that Google Sheet. Please verify the URL and sharing permissions.',
+        });
+      }
+
+      const matchedNorth = findMatchingTab(tabs, [northSheetName, 'WebNorth', 'NorthJO']);
+      const matchedSouth = findMatchingTab(tabs, [southSheetName, 'WebSouth', 'SouthJO']);
+      if (!matchedNorth && !matchedSouth) {
+        return res.status(400).json({
+          success: false,
+          error: `Neither "${northSheetName}" nor "${southSheetName}" was found. Available tabs: ${tabs
+            .map((t) => t.name)
+            .join(', ')}`,
+        });
+      }
+
+      saveJoSourceConfig({
+        spreadsheetId,
+        northSheetName: matchedNorth?.name || northSheetName,
+        southSheetName: matchedSouth?.name || southSheetName,
+      });
+
+      const synced = await ensureJoSheetsCache(token, true);
+      const records = [...synced.northJo, ...synced.southJo];
+      const summary = computeJoSheetsSummary(synced.northJo, synced.southJo);
+
+      res.json({
+        success: true,
+        spreadsheetId: synced.spreadsheetId,
+        northJo: synced.northJo,
+        southJo: synced.southJo,
+        records,
+        summary,
+        sourceConfig: synced.sourceConfig,
+        lastSynced: new Date(synced.lastFetched).toISOString(),
+      });
+    } catch (err: any) {
+      console.error('Update JO source error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to connect JO Creation Google Sheet',
+      });
+    }
+  });
+
+  async function writeApprovalViaSheetsApi(params: {
+    spreadsheetId: string;
+    sheetName: string;
+    joNo: string;
+    rowNumber: number;
+    bearerToken: string;
+    value?: string;
+  }): Promise<{
+    ok: boolean;
+    targetColumn: string;
+    targetRowNumber: number;
+    error?: string;
+    status?: number;
+    needsConsent?: boolean;
+  }> {
+    const { spreadsheetId, sheetName, joNo, rowNumber, bearerToken } = params;
+    const cellValue = params.value !== undefined ? params.value : 'APPROVED';
+    let targetColLetter = 'Q';
+    let targetRowNumber = rowNumber;
+
+    try {
+      // Read the full tab without hardcoded A1:Z5000 bounds so sheets with <26 columns or <5000 rows never throw "exceeds grid limits"
+      const readRange = encodeURIComponent(formatSheetRange(sheetName));
+      const readUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${readRange}`;
+      const readResp = await fetch(readUrl, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!readResp.ok) {
+        const errBody: any = await readResp.json().catch(() => ({}));
+        const msg = errBody?.error?.message || readResp.statusText || `HTTP ${readResp.status}`;
+        const lower = msg.toLowerCase();
+        return {
+          ok: false,
+          targetColumn: targetColLetter,
+          targetRowNumber,
+          error: msg,
+          status: readResp.status,
+          needsConsent:
+            readResp.status === 403 &&
+            (lower.includes('insufficient') || lower.includes('scope')),
+        };
+      }
+
+      const readData: any = await readResp.json();
+      const values: string[][] = Array.isArray(readData.values) ? readData.values : [];
+      if (values.length <= 1) {
+        return {
+          ok: false,
+          targetColumn: targetColLetter,
+          targetRowNumber,
+          error: `Sheet "${sheetName}" returned no data rows.`,
+        };
+      }
+
+      let headerRowIndex = 0;
+      for (let r = 0; r < Math.min(values.length, 5); r++) {
+        const normalized = values[r].map((h) =>
+          String(h || '').trim().toUpperCase().replace(/\s+/g, ' ')
+        );
+        if (normalized.some((h) => h === 'JO NO' || h === 'JO NUMBER')) {
+          headerRowIndex = r;
+          break;
+        }
+      }
+
+      const headerRow = values[headerRowIndex].map((h) =>
+        String(h || '').trim().toUpperCase().replace(/\s+/g, ' ')
+      );
+      const findCol = (aliases: string[]): number => {
+        for (const alias of aliases) {
+          const idx = headerRow.findIndex((h) => h === alias);
+          if (idx !== -1) return idx;
+        }
+        for (const alias of aliases) {
+          const idx = headerRow.findIndex((h) => h.includes(alias));
+          if (idx !== -1) return idx;
+        }
+        return -1;
+      };
+
+      const idxJoNo = findCol(['JO NO', 'JO NUMBER']);
+      const idxExplicitWebApp = findCol(['WEB APP APPROVAL']);
+      const idxApproval = findCol([
+        'ENGR OTAN APPROVAL',
+        'ENGR. OTAN APPROVAL',
+        'OTAN APPROVAL',
+      ]);
+
+      if (idxJoNo === -1) {
+        return {
+          ok: false,
+          targetColumn: targetColLetter,
+          targetRowNumber,
+          error: `Could not locate JO NO column in "${sheetName}".`,
+        };
+      }
+
+      const targetColIdx =
+        idxExplicitWebApp !== -1
+          ? idxExplicitWebApp
+          : idxApproval !== -1
+            ? idxApproval + 1
+            : 16; // Column Q (0-indexed 16)
+      targetColLetter = columnIndexToLetter(targetColIdx);
+
+      const normJo = (v: unknown) =>
+        String(v || '').trim().toUpperCase().replace(/\s+/g, ' ');
+      const targetJoNorm = normJo(joNo);
+
+      let resolvedRow = -1;
+      if (
+        rowNumber >= headerRowIndex + 2 &&
+        rowNumber <= values.length &&
+        normJo(values[rowNumber - 1]?.[idxJoNo]) === targetJoNorm
+      ) {
+        resolvedRow = rowNumber;
+      } else {
+        for (let i = headerRowIndex + 1; i < values.length; i++) {
+          if (normJo(values[i]?.[idxJoNo]) === targetJoNorm) {
+            resolvedRow = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (resolvedRow === -1) {
+        return {
+          ok: false,
+          targetColumn: targetColLetter,
+          targetRowNumber,
+          error: `Could not find Job Order "${joNo}" in "${sheetName}".`,
+        };
+      }
+
+      targetRowNumber = resolvedRow;
+      const cellRange = encodeURIComponent(
+        formatSheetRange(sheetName, `${targetColLetter}${targetRowNumber}`)
+      );
+      const cellWriteUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${cellRange}?valueInputOption=USER_ENTERED`;
+      const doCellPut = () =>
+        fetch(cellWriteUrl, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${bearerToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            values: [[cellValue]],
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+
+      let writeResp = await doCellPut();
+
+      // Auto-expand sheet grid if Column Q (or target row) exceeds current sheet columnCount/rowCount
+      if (!writeResp.ok && writeResp.status === 400) {
+        const firstErrBody: any = await writeResp.json().catch(() => ({}));
+        const firstMsg = String(firstErrBody?.error?.message || writeResp.statusText || '');
+        if (firstMsg.toLowerCase().includes('grid limits')) {
+          try {
+            const metaResp = await fetch(
+              `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+                spreadsheetId
+              )}?fields=sheets.properties(sheetId,title,gridProperties)`,
+              {
+                headers: { Authorization: `Bearer ${bearerToken}` },
+                signal: AbortSignal.timeout(8000),
+              }
+            );
+            if (metaResp.ok) {
+              const metaJson: any = await metaResp.json();
+              const sheetProps = (metaJson?.sheets || []).find(
+                (s: any) =>
+                  String(s?.properties?.title || '').trim().toLowerCase() ===
+                  sheetName.trim().toLowerCase()
+              )?.properties;
+              if (sheetProps && typeof sheetProps.sheetId === 'number') {
+                const currentRows = Number(sheetProps.gridProperties?.rowCount || 1000);
+                const currentCols = Number(sheetProps.gridProperties?.columnCount || 16);
+                const nextRows = Math.max(currentRows, targetRowNumber);
+                const nextCols = Math.max(currentCols, targetColIdx + 1);
+                const resizeResp = await fetch(
+                  `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+                    spreadsheetId
+                  )}:batchUpdate`,
+                  {
+                    method: 'POST',
+                    headers: {
+                      Authorization: `Bearer ${bearerToken}`,
+                      'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                      requests: [
+                        {
+                          updateSheetProperties: {
+                            properties: {
+                              sheetId: sheetProps.sheetId,
+                              gridProperties: {
+                                rowCount: nextRows,
+                                columnCount: nextCols,
+                              },
+                            },
+                            fields: 'gridProperties(rowCount,columnCount)',
+                          },
+                        },
+                      ],
+                    }),
+                    signal: AbortSignal.timeout(8000),
+                  }
+                );
+                if (resizeResp.ok) {
+                  writeResp = await doCellPut();
+                }
+              }
+            }
+          } catch {
+            // Fall through to error handling below
+          }
+        } else {
+          return {
+            ok: false,
+            targetColumn: targetColLetter,
+            targetRowNumber,
+            error: firstMsg || `HTTP ${writeResp.status}`,
+            status: writeResp.status,
+            needsConsent: false,
+          };
+        }
+      }
+
+      if (writeResp.ok) {
+        // Best-effort ensure column header says WEB APP APPROVAL if blank (never fail approval if Row 1 is protected)
+        const existingHeader = String(values[headerRowIndex]?.[targetColIdx] || '').trim();
+        if (!existingHeader && cellValue !== '') {
+          try {
+            const headerRange = encodeURIComponent(
+              formatSheetRange(sheetName, `${targetColLetter}${headerRowIndex + 1}`)
+            );
+            await fetch(
+              `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+                spreadsheetId
+              )}/values/${headerRange}?valueInputOption=USER_ENTERED`,
+              {
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bearer ${bearerToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ values: [['WEB APP APPROVAL']] }),
+                signal: AbortSignal.timeout(6000),
+              }
+            );
+          } catch {
+            // Non-fatal if Row 1 is protected
+          }
+        }
+        return { ok: true, targetColumn: targetColLetter, targetRowNumber };
+      }
+
+      const errBody: any = await writeResp.json().catch(() => ({}));
+      const msg = errBody?.error?.message || writeResp.statusText || `HTTP ${writeResp.status}`;
+      const lower = msg.toLowerCase();
+      return {
+        ok: false,
+        targetColumn: targetColLetter,
+        targetRowNumber,
+        error: msg,
+        status: writeResp.status,
+        needsConsent:
+          writeResp.status === 403 &&
+          (lower.includes('insufficient') || lower.includes('scope')),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        targetColumn: targetColLetter,
+        targetRowNumber,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async function writeApprovalToGoogleSheet(params: {
+    spreadsheetId: string;
+    sheetName: string;
+    joNo: string;
+    rowNumber: number;
+    targetColumn: string;
+    oauthToken?: string;
+    approvedBy: string;
+    value?: string;
+  }): Promise<{
+    synced: boolean;
+    targetColumn: string;
+    targetRowNumber: number;
+    error: string | null;
+    needsConsent?: boolean;
+    oauthStatus?: number;
+  }> {
+    const cellValue = params.value !== undefined ? params.value : 'APPROVED';
+    let targetColLetter = params.targetColumn || 'Q';
+    let targetRowNumber = params.rowNumber || 0;
+    const errors: string[] = [];
+    let needsConsent = false;
+    let oauthStatus: number | undefined;
+
+    // 1. Authorized Google OAuth user token
+    if (params.oauthToken) {
+      const res = await writeApprovalViaSheetsApi({
+        spreadsheetId: params.spreadsheetId,
+        sheetName: params.sheetName,
+        joNo: params.joNo,
+        rowNumber: targetRowNumber,
+        bearerToken: params.oauthToken,
+        value: cellValue,
+      });
+      targetColLetter = res.targetColumn || targetColLetter;
+      targetRowNumber = res.targetRowNumber || targetRowNumber;
+      if (res.ok) {
+        return {
+          synced: true,
+          targetColumn: targetColLetter,
+          targetRowNumber,
+          error: null,
+        };
+      }
+      oauthStatus = res.status;
+      if (res.needsConsent) needsConsent = true;
+      if (res.error) errors.push(`Google OAuth: ${res.error}`);
+    }
+
+    // 2. Optional Server Service Account JSON (zero-login server-to-server write)
+    const saRes = await getServiceAccountAccessToken();
+    if (saRes.token) {
+      const res = await writeApprovalViaSheetsApi({
+        spreadsheetId: params.spreadsheetId,
+        sheetName: params.sheetName,
+        joNo: params.joNo,
+        rowNumber: targetRowNumber,
+        bearerToken: saRes.token,
+        value: cellValue,
+      });
+      targetColLetter = res.targetColumn || targetColLetter;
+      targetRowNumber = res.targetRowNumber || targetRowNumber;
+      if (res.ok) {
+        serviceAccountHealth.sheetAccessOk = true;
+        serviceAccountHealth.error = null;
+        return {
+          synced: true,
+          targetColumn: targetColLetter,
+          targetRowNumber,
+          error: null,
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        serviceAccountHealth.sheetAccessOk = false;
+        serviceAccountHealth.error = res.error || 'Permission denied';
+      }
+      if (res.error) {
+        const hint =
+          res.status === 403 && saRes.clientEmail
+            ? ` (Share the Google Sheet as Editor with ${saRes.clientEmail})`
+            : '';
+        errors.push(`Service Account: ${res.error}${hint}`);
+      }
+    } else if (saRes.error) {
+      errors.push(`Service Account: ${saRes.error}`);
+    }
+
+    // 3. Google Apps Script Web App webhook (zero-login real-time write configured on the spreadsheet)
+    if (getActiveApprovalWebhookUrl()) {
+      const webhookRes = await pushApprovalViaAppsScriptWebhook({
+        spreadsheetId: params.spreadsheetId,
+        sheetName: params.sheetName,
+        joNo: params.joNo,
+        rowNumber: targetRowNumber,
+        targetColumn: targetColLetter,
+        approvedBy: params.approvedBy,
+        value: cellValue,
+      });
+      if (webhookRes.ok) {
+        return {
+          synced: true,
+          targetColumn: targetColLetter,
+          targetRowNumber,
+          error: null,
+        };
+      }
+      if (webhookRes.error) {
+        errors.push(`Apps Script: ${webhookRes.error}`);
+      }
+    }
+
+    const fallbackError =
+      errors.length > 0
+        ? errors.join(' | ')
+        : 'Sign in with Google (jmerquiado.apec@gmail.com or joshsombrero.apec@gmail.com with Editor permission) or connect the Apps Script Web App to update Column Q.';
+
+    return {
+      synced: false,
+      targetColumn: targetColLetter,
+      targetRowNumber,
+      error: fallbackError,
+      needsConsent,
+      oauthStatus,
+    };
+  }
+
+  async function flushPendingJoApprovals(
+    spreadsheetId: string,
+    northSheetName: string,
+    southSheetName: string,
+    oauthToken?: string
+  ): Promise<{ syncedCount: number; failedCount: number; lastError: string | null }> {
+    const approvals = loadJoApprovals();
+    let syncedCount = 0;
+    let failedCount = 0;
+    let lastError: string | null = null;
+    let modified = false;
+
+    for (const [key, entry] of Object.entries(approvals)) {
+      if (!entry || entry.spreadsheetId !== spreadsheetId || entry.syncedToGoogleSheet) {
+        continue;
+      }
+
+      const sheetName = entry.region === 'NorthJO' ? northSheetName : southSheetName;
+      const writeRes = await writeApprovalToGoogleSheet({
+        spreadsheetId,
+        sheetName,
+        joNo: entry.joNo,
+        rowNumber: entry.rowNumber,
+        targetColumn: entry.targetColumn || 'Q',
+        oauthToken,
+        approvedBy: entry.approvedBy,
+      });
+
+      if (writeRes.synced) {
+        approvals[key] = {
+          ...entry,
+          rowNumber: writeRes.targetRowNumber || entry.rowNumber,
+          targetColumn: writeRes.targetColumn || entry.targetColumn,
+          syncedToGoogleSheet: true,
+        };
+        syncedCount++;
+        modified = true;
+      } else {
+        failedCount++;
+        lastError = writeRes.error;
+      }
+    }
+
+    if (modified) {
+      writeJoApprovalsMap(approvals);
+    }
+
+    return { syncedCount, failedCount, lastError };
+  }
+
+  // API Route: Configure or test Google Apps Script Web App URL for passwordless real-time Column Q writes
+  app.post('/api/jo/sheets/webhook', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const rawUrl = String(req.body?.approvalWebhookUrl || '').trim();
+
+      let sanitized: string | null = null;
+      if (rawUrl) {
+        sanitized = sanitizeAppsScriptWebhookUrl(rawUrl);
+        if (!sanitized) {
+          return res.status(400).json({
+            success: false,
+            error:
+              'Please enter a valid Google Apps Script Web App URL (must start with https://script.google.com/macros/s/...).',
+          });
+        }
+      }
+
+      const currentCfg = loadJoSourceConfig();
+      saveJoSourceConfig({
+        spreadsheetId: currentCfg.spreadsheetId,
+        northSheetName: currentCfg.northSheetName,
+        southSheetName: currentCfg.southSheetName,
+        approvalWebhookUrl: sanitized || '',
+      });
+
+      const currentSheets = await ensureJoSheetsCache(token, false);
+      const northSheetName =
+        currentSheets.sourceConfig.matchedNorthSheet || currentCfg.northSheetName;
+      const southSheetName =
+        currentSheets.sourceConfig.matchedSouthSheet || currentCfg.southSheetName;
+
+      const flushRes = sanitized
+        ? await flushPendingJoApprovals(
+            currentCfg.spreadsheetId,
+            northSheetName,
+            southSheetName,
+            token
+          )
+        : { syncedCount: 0, failedCount: 0, lastError: null };
+
+      const refreshed = await ensureJoSheetsCache(token, true);
+      const records = [...refreshed.northJo, ...refreshed.southJo];
+      const summary = computeJoSheetsSummary(refreshed.northJo, refreshed.southJo);
+
+      res.json({
+        success: true,
+        syncedCount: flushRes.syncedCount,
+        failedCount: flushRes.failedCount,
+        lastError: flushRes.lastError,
+        sheets: {
+          success: true,
+          spreadsheetId: refreshed.spreadsheetId,
+          northJo: refreshed.northJo,
+          southJo: refreshed.southJo,
+          records,
+          summary,
+          sourceConfig: refreshed.sourceConfig,
+          lastSynced: new Date(refreshed.lastFetched).toISOString(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Save JO approval webhook error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to configure Google Apps Script Web App URL',
+      });
+    }
+  });
+
+  // API Route: Push any pending locally-saved approvals to Google Sheets Column Q
+  app.post('/api/jo/sheets/sync-pending', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const authorizedApprovers = getAuthorizedApprovers();
+
+      let canWriteWithOAuth = false;
+      if (token) {
+        const tokenInfo = await inspectGoogleAccessToken(token);
+        if (!tokenInfo.valid) {
+          return res.status(401).json({
+            success: false,
+            needsAuth: true,
+            error: 'Your Google session expired. Please sign in again to sync Column Q.',
+          });
+        }
+        if (tokenInfo.email && !authorizedApprovers.has(tokenInfo.email)) {
+          return res.status(403).json({
+            success: false,
+            error: `Account "${tokenInfo.email}" is not authorized to sync approvals to Google Sheets.`,
+          });
+        }
+        if (
+          tokenInfo.scopes.length > 0 &&
+          !tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
+        ) {
+          return res.status(403).json({
+            success: false,
+            needsAuth: true,
+            needsConsent: true,
+            error:
+              'Google Sheets edit permission was not granted. Please sign in again and allow spreadsheet editing.',
+          });
+        }
+        canWriteWithOAuth = true;
+      }
+
+      const activeCfg = loadJoSourceConfig();
+      const currentSheets = await ensureJoSheetsCache(
+        canWriteWithOAuth ? token : undefined,
+        false
+      );
+      const northSheetName =
+        currentSheets.sourceConfig.matchedNorthSheet || activeCfg.northSheetName;
+      const southSheetName =
+        currentSheets.sourceConfig.matchedSouthSheet || activeCfg.southSheetName;
+
+      const flushRes = await flushPendingJoApprovals(
+        activeCfg.spreadsheetId,
+        northSheetName,
+        southSheetName,
+        canWriteWithOAuth ? token : undefined
+      );
+
+      const refreshed = await ensureJoSheetsCache(
+        canWriteWithOAuth ? token : undefined,
+        true
+      );
+      const records = [...refreshed.northJo, ...refreshed.southJo];
+      const summary = computeJoSheetsSummary(refreshed.northJo, refreshed.southJo);
+
+      res.json({
+        success: true,
+        syncedCount: flushRes.syncedCount,
+        failedCount: flushRes.failedCount,
+        lastError: flushRes.lastError,
+        sheets: {
+          success: true,
+          spreadsheetId: refreshed.spreadsheetId,
+          northJo: refreshed.northJo,
+          southJo: refreshed.southJo,
+          records,
+          summary,
+          sourceConfig: refreshed.sourceConfig,
+          lastSynced: new Date(refreshed.lastFetched).toISOString(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Sync pending JO approvals error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to sync pending approvals to Google Sheets',
+      });
+    }
+  });
+
+  // API Route: Approve a Job Order non-destructively into Column Q (beside ENGR OTAN APPROVAL)
+  // No email login required; pushes directly to Google Sheets in real time via OAuth, Service Account, or Apps Script Web App
+  app.post('/api/jo/sheets/approve', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const authorizedApprovers = getAuthorizedApprovers();
+
+      const body = req.body || {};
+      const region: JoSheetRegion | null =
+        body.region === 'SouthJO' ? 'SouthJO' : body.region === 'NorthJO' ? 'NorthJO' : null;
+      const joNo = String(body.joNo || '').trim();
+      const hintedRowNumber = Number(body.rowNumber) || 0;
+
+      if (!region) {
+        return res
+          .status(400)
+          .json({ success: false, error: 'Invalid sheet region (expected NorthJO or SouthJO).' });
+      }
+      if (!joNo || joNo.length > 120) {
+        return res
+          .status(400)
+          .json({ success: false, error: 'A valid JO Number is required to approve this Job Order.' });
+      }
+
+      // If a Google OAuth token is provided, validate token activity, scopes, and authorized email server-side.
+      let verifiedEmail: string | null = null;
+      let canWriteWithOAuth = false;
+      if (token) {
+        const tokenInfo = await inspectGoogleAccessToken(token);
+        if (!tokenInfo.valid) {
+          return res.status(401).json({
+            success: false,
+            needsAuth: true,
+            error:
+              'Your Google sign-in session expired or is invalid. Please click "Authorize & Approve to Sheet" to sign in again.',
+          });
+        }
+        if (tokenInfo.email) {
+          if (!authorizedApprovers.has(tokenInfo.email)) {
+            return res.status(403).json({
+              success: false,
+              error: `Account "${tokenInfo.email}" is not authorized to approve Job Orders. Authorized accounts: ${Array.from(authorizedApprovers).join(', ')}.`,
+            });
+          }
+          verifiedEmail = tokenInfo.email;
+        }
+        if (
+          tokenInfo.scopes.length > 0 &&
+          !tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
+        ) {
+          return res.status(403).json({
+            success: false,
+            needsAuth: true,
+            needsConsent: true,
+            error:
+              'Google Sheets edit permission is required to write Column Q. Click "Authorize & Approve to Sheet" and allow spreadsheet editing.',
+          });
+        }
+        canWriteWithOAuth = true;
+      }
+
+      const activeCfg = loadJoSourceConfig();
+      const activeSpreadsheetId = activeCfg.spreadsheetId;
+      // Avoid slow pre-sync when cache/snapshot is already loaded; writeApprovalToGoogleSheet reads the live tab directly.
+      if (joSheetsCache.northJo.length === 0 && joSheetsCache.southJo.length === 0) {
+        await ensureJoSheetsCache(canWriteWithOAuth ? token : undefined, false);
+      }
+      const sheetName =
+        region === 'NorthJO'
+          ? joSheetsCache.sourceConfig.matchedNorthSheet || activeCfg.northSheetName
+          : joSheetsCache.sourceConfig.matchedSouthSheet || activeCfg.southSheetName;
+
+      const regionList = region === 'NorthJO' ? joSheetsCache.northJo : joSheetsCache.southJo;
+      const matchedCachedRecord = regionList.find(
+        (r) => r.joNo.trim().toUpperCase() === joNo.toUpperCase()
+      );
+
+      let targetColLetter = matchedCachedRecord?.webAppApprovalCol || 'Q';
+      let targetRowNumber = matchedCachedRecord?.rowNumber || hintedRowNumber || 0;
+      const approvedBy = verifiedEmail || DEFAULT_AUTHORIZED_APPROVERS.join(' / ');
+
+      const writeRes = await writeApprovalToGoogleSheet({
+        spreadsheetId: activeSpreadsheetId,
+        sheetName,
+        joNo,
+        rowNumber: targetRowNumber,
+        targetColumn: targetColLetter,
+        oauthToken: canWriteWithOAuth ? token : undefined,
+        approvedBy,
+      });
+
+      targetColLetter = writeRes.targetColumn || targetColLetter;
+      targetRowNumber = writeRes.targetRowNumber || targetRowNumber;
+      const syncedToGoogleSheet = writeRes.synced;
+
+      if (!matchedCachedRecord && !syncedToGoogleSheet) {
+        return res.status(404).json({
+          success: false,
+          error: `Could not find Job Order "${joNo}" in ${sheetName}.`,
+        });
+      }
+
+      // Guarantee every approval reflects in Google Sheets Column Q before confirming
+      if (!syncedToGoogleSheet) {
+        const statusCode = writeRes.needsConsent
+          ? 403
+          : writeRes.oauthStatus === 401 || !canWriteWithOAuth
+            ? 401
+            : 502;
+        return res.status(statusCode).json({
+          success: false,
+          needsAuth:
+            !canWriteWithOAuth ||
+            writeRes.oauthStatus === 401 ||
+            Boolean(writeRes.needsConsent),
+          needsConsent: Boolean(writeRes.needsConsent),
+          error:
+            writeRes.error ||
+            `Failed to write APPROVED into Column ${targetColLetter} of ${sheetName}.`,
+        });
+      }
+
+      // Persist confirmed Google Sheet approval server-side
+      saveJoApproval({
+        spreadsheetId: activeSpreadsheetId,
+        region,
+        joNo,
+        rowNumber: targetRowNumber,
+        targetColumn: targetColLetter,
+        status: 'APPROVED',
+        approvedBy,
+        approvedAt: new Date().toISOString(),
+        syncedToGoogleSheet: true,
+      });
+
+      const markApprovedInList = (list: SyncedJoRecord[]) =>
+        list.map((r) =>
+          r.joNo.trim().toUpperCase() === joNo.toUpperCase()
+            ? {
+                ...r,
+                webAppApproval: 'APPROVED',
+                webAppApprovalCol: targetColLetter,
+                webAppApprovalSynced: true,
+              }
+            : r
+        );
+
+      if (region === 'NorthJO') {
+        joSheetsCache.northJo = markApprovedInList(joSheetsCache.northJo);
+      } else {
+        joSheetsCache.southJo = markApprovedInList(joSheetsCache.southJo);
+      }
+
+      let northJo = applyPersistedJoApprovals(
+        activeSpreadsheetId,
+        'NorthJO',
+        joSheetsCache.northJo
+      );
+      let southJo = applyPersistedJoApprovals(
+        activeSpreadsheetId,
+        'SouthJO',
+        joSheetsCache.southJo
+      );
+      let nextSourceConfig: JoSourceConfigStatus = {
+        ...joSheetsCache.sourceConfig,
+        ...buildJoSourceWriteMeta(activeSpreadsheetId),
+      };
+
+      // Force-refresh live from the Google Sheet when an authenticated token is available
+      if (canWriteWithOAuth && token) {
+        try {
+          const refreshed = await ensureJoSheetsCache(token, true);
+          northJo = refreshed.northJo;
+          southJo = refreshed.southJo;
+          nextSourceConfig = refreshed.sourceConfig;
+        } catch {
+          // Keep immediately updated cache if re-read times out
+        }
+      } else {
+        saveJoSheetsSnapshot(activeSpreadsheetId, northJo, southJo, Date.now());
+      }
+
+      const allRecords = [...northJo, ...southJo];
+      const summary = computeJoSheetsSummary(northJo, southJo);
+      const updatedRecord =
+        (region === 'NorthJO' ? northJo : southJo).find(
+          (r) => r.joNo.trim().toUpperCase() === joNo.toUpperCase()
+        ) || null;
+
+      res.json({
+        success: true,
+        approvedJoNo: joNo,
+        approvedBy,
+        targetColumn: targetColLetter,
+        syncedToGoogleSheet: true,
+        sheetSyncError: null,
+        updatedRecord,
+        sheets: {
+          success: true,
+          spreadsheetId: activeSpreadsheetId,
+          northJo,
+          southJo,
+          records: allRecords,
+          summary,
+          sourceConfig: nextSourceConfig,
+          lastSynced: new Date(joSheetsCache.lastFetched || Date.now()).toISOString(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Approve JO sheet error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to approve Job Order',
+      });
+    }
+  });
+
+  // API Route: Remove / Clear Web App Approval in Column Q of Google Sheets
+  app.post('/api/jo/sheets/unapprove', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const authorizedApprovers = getAuthorizedApprovers();
+
+      const body = req.body || {};
+      const region: JoSheetRegion | null =
+        body.region === 'SouthJO' ? 'SouthJO' : body.region === 'NorthJO' ? 'NorthJO' : null;
+      const joNo = String(body.joNo || '').trim();
+      const hintedRowNumber = Number(body.rowNumber) || 0;
+
+      if (!region) {
+        return res
+          .status(400)
+          .json({ success: false, error: 'Invalid sheet region (expected NorthJO or SouthJO).' });
+      }
+      if (!joNo || joNo.length > 120) {
+        return res
+          .status(400)
+          .json({ success: false, error: 'A valid JO Number is required to remove approval.' });
+      }
+
+      let verifiedEmail: string | null = null;
+      let canWriteWithOAuth = false;
+      if (token) {
+        const tokenInfo = await inspectGoogleAccessToken(token);
+        if (!tokenInfo.valid) {
+          return res.status(401).json({
+            success: false,
+            needsAuth: true,
+            error:
+              'Your Google sign-in session expired or is invalid. Please click "Authorize & Remove Approval" to sign in again.',
+          });
+        }
+        if (tokenInfo.email) {
+          if (!authorizedApprovers.has(tokenInfo.email)) {
+            return res.status(403).json({
+              success: false,
+              error: `Account "${tokenInfo.email}" is not authorized to modify Job Order approvals.`,
+            });
+          }
+          verifiedEmail = tokenInfo.email;
+        }
+        if (
+          tokenInfo.scopes.length > 0 &&
+          !tokenInfo.scopes.includes('https://www.googleapis.com/auth/spreadsheets')
+        ) {
+          return res.status(403).json({
+            success: false,
+            needsAuth: true,
+            needsConsent: true,
+            error:
+              'Google Sheets edit permission is required to clear Column Q. Click "Authorize & Remove Approval" and allow spreadsheet editing.',
+          });
+        }
+        canWriteWithOAuth = true;
+      }
+
+      const activeCfg = loadJoSourceConfig();
+      const activeSpreadsheetId = activeCfg.spreadsheetId;
+      if (joSheetsCache.northJo.length === 0 && joSheetsCache.southJo.length === 0) {
+        await ensureJoSheetsCache(canWriteWithOAuth ? token : undefined, false);
+      }
+      const sheetName =
+        region === 'NorthJO'
+          ? joSheetsCache.sourceConfig.matchedNorthSheet || activeCfg.northSheetName
+          : joSheetsCache.sourceConfig.matchedSouthSheet || activeCfg.southSheetName;
+
+      const regionList = region === 'NorthJO' ? joSheetsCache.northJo : joSheetsCache.southJo;
+      const matchedCachedRecord = regionList.find(
+        (r) => r.joNo.trim().toUpperCase() === joNo.toUpperCase()
+      );
+
+      let targetColLetter = matchedCachedRecord?.webAppApprovalCol || 'Q';
+      let targetRowNumber = matchedCachedRecord?.rowNumber || hintedRowNumber || 0;
+      const approvedBy = verifiedEmail || DEFAULT_AUTHORIZED_APPROVERS.join(' / ');
+
+      const clearRes = await writeApprovalToGoogleSheet({
+        spreadsheetId: activeSpreadsheetId,
+        sheetName,
+        joNo,
+        rowNumber: targetRowNumber,
+        targetColumn: targetColLetter,
+        oauthToken: canWriteWithOAuth ? token : undefined,
+        approvedBy,
+        value: '',
+      });
+
+      targetColLetter = clearRes.targetColumn || targetColLetter;
+      targetRowNumber = clearRes.targetRowNumber || targetRowNumber;
+
+      if (!matchedCachedRecord && !clearRes.synced) {
+        return res.status(404).json({
+          success: false,
+          error: `Could not find Job Order "${joNo}" in ${sheetName}.`,
+        });
+      }
+
+      if (!clearRes.synced) {
+        const statusCode = clearRes.needsConsent
+          ? 403
+          : clearRes.oauthStatus === 401 || !canWriteWithOAuth
+            ? 401
+            : 502;
+        return res.status(statusCode).json({
+          success: false,
+          needsAuth:
+            !canWriteWithOAuth ||
+            clearRes.oauthStatus === 401 ||
+            Boolean(clearRes.needsConsent),
+          needsConsent: Boolean(clearRes.needsConsent),
+          error:
+            clearRes.error ||
+            `Failed to clear Column ${targetColLetter} of ${sheetName}.`,
+        });
+      }
+
+      deleteJoApproval(activeSpreadsheetId, region, joNo);
+
+      const clearRecordInList = (list: SyncedJoRecord[]) =>
+        list.map((r) =>
+          r.joNo.trim().toUpperCase() === joNo.toUpperCase()
+            ? { ...r, webAppApproval: '', webAppApprovalSynced: undefined }
+            : r
+        );
+
+      if (region === 'NorthJO') {
+        joSheetsCache.northJo = clearRecordInList(joSheetsCache.northJo);
+      } else {
+        joSheetsCache.southJo = clearRecordInList(joSheetsCache.southJo);
+      }
+
+      let northJo = applyPersistedJoApprovals(
+        activeSpreadsheetId,
+        'NorthJO',
+        joSheetsCache.northJo
+      );
+      let southJo = applyPersistedJoApprovals(
+        activeSpreadsheetId,
+        'SouthJO',
+        joSheetsCache.southJo
+      );
+      let nextSourceConfig: JoSourceConfigStatus = {
+        ...joSheetsCache.sourceConfig,
+        ...buildJoSourceWriteMeta(activeSpreadsheetId),
+      };
+
+      if (canWriteWithOAuth && token) {
+        try {
+          const refreshed = await ensureJoSheetsCache(token, true);
+          northJo = refreshed.northJo;
+          southJo = refreshed.southJo;
+          nextSourceConfig = refreshed.sourceConfig;
+        } catch {
+          // Keep cleared cache if immediate re-read times out
+        }
+      } else {
+        saveJoSheetsSnapshot(activeSpreadsheetId, northJo, southJo, Date.now());
+      }
+
+      const allRecords = [...northJo, ...southJo];
+      const summary = computeJoSheetsSummary(northJo, southJo);
+      const updatedRecord =
+        (region === 'NorthJO' ? northJo : southJo).find(
+          (r) => r.joNo.trim().toUpperCase() === joNo.toUpperCase()
+        ) || null;
+
+      res.json({
+        success: true,
+        clearedJoNo: joNo,
+        targetColumn: targetColLetter,
+        syncedToGoogleSheet: true,
+        updatedRecord,
+        sheets: {
+          success: true,
+          spreadsheetId: activeSpreadsheetId,
+          northJo,
+          southJo,
+          records: allRecords,
+          summary,
+          sourceConfig: nextSourceConfig,
+          lastSynced: new Date(joSheetsCache.lastFetched || Date.now()).toISOString(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Unapprove JO sheet error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to remove Job Order approval',
+      });
+    }
+  });
+
+  // API Route: JO Project Metadata & Auto-Sequence Generator (Synced with NorthJO & SouthJO)
+  app.get('/api/jo/meta', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const [records, joSheets] = await Promise.all([
+        ensureCache(token),
+        ensureJoSheetsCache(token).catch(() => ({ northJo: [], southJo: [], lastFetched: 0 })),
+      ]);
+      const savedJos = loadJobOrders();
+      const currentYear = new Date().getFullYear();
+
+      // Regional global max sequences directly from NorthJO & SouthJO sheets + local saved JOs
+      let northMaxSeq = 0;
+      let southMaxSeq = 0;
+      const contractorsSet = new Set<string>();
+      const syncedSiteCounts = new Map<string, Set<string>>();
+
+      for (const item of joSheets.northJo) {
+        const seq = extractJoSequence(item.joNo);
+        if (seq > northMaxSeq) northMaxSeq = seq;
+        if (item.contractor) contractorsSet.add(item.contractor);
+        const siteKey = item.site.trim().toUpperCase();
+        if (siteKey && item.joNo) {
+          if (!syncedSiteCounts.has(siteKey)) syncedSiteCounts.set(siteKey, new Set());
+          syncedSiteCounts.get(siteKey)!.add(item.joNo);
+        }
+      }
+      for (const item of joSheets.southJo) {
+        const seq = extractJoSequence(item.joNo);
+        if (seq > southMaxSeq) southMaxSeq = seq;
+        if (item.contractor) contractorsSet.add(item.contractor);
+        const siteKey = item.site.trim().toUpperCase();
+        if (siteKey && item.joNo) {
+          if (!syncedSiteCounts.has(siteKey)) syncedSiteCounts.set(siteKey, new Set());
+          syncedSiteCounts.get(siteKey)!.add(item.joNo);
+        }
+      }
+
+      for (const jo of savedJos) {
+        const seq = extractJoSequence(jo.joNumber);
+        const isSouth =
+          jo.region === 'SouthJO' || (jo.areaSpe || '').toUpperCase().includes('SOUTH');
+        if (isSouth) {
+          if (seq > southMaxSeq) southMaxSeq = seq;
+        } else {
+          if (seq > northMaxSeq) northMaxSeq = seq;
+        }
+        if (jo.contractor) contractorsSet.add(jo.contractor);
+      }
+
+      const projectMap = new Map<
+        string,
+        {
+          project: string;
+          projectCode: string;
+          developer: string;
+          areaSpe: string;
+          inchargeCounts: Record<string, number>;
+          totalUnits: number;
+          energizedCount: number;
+          readyForAwardCount: number;
+          unassignedJoCount: number;
+          existingJos: Set<string>;
+          maxSeq: number;
+        }
+      >();
+
+      for (const r of records) {
+        const proj = (r.project || '').trim();
+        if (!proj) continue;
+
+        let entry = projectMap.get(proj);
+        if (!entry) {
+          entry = {
+            project: proj,
+            projectCode: (r.projectCode || '').trim(),
+            developer: (r.developer || '').trim(),
+            areaSpe: (r.areaSpe || '').trim(),
+            inchargeCounts: {},
+            totalUnits: 0,
+            energizedCount: 0,
+            readyForAwardCount: 0,
+            unassignedJoCount: 0,
+            existingJos: new Set<string>(),
+            maxSeq: 0,
+          };
+          projectMap.set(proj, entry);
+        }
+
+        if (!entry.projectCode && r.projectCode) entry.projectCode = r.projectCode.trim();
+        if (!entry.developer && r.developer) entry.developer = r.developer.trim();
+        if (!entry.areaSpe && r.areaSpe) entry.areaSpe = r.areaSpe.trim();
+
+        const inc = (r.incharge || '').trim();
+        if (inc && inc !== '-') {
+          entry.inchargeCounts[inc] = (entry.inchargeCounts[inc] || 0) + 1;
+        }
+
+        entry.totalUnits++;
+        if ((r.unitsStatus || '').toUpperCase().includes('ENERGIZED')) {
+          entry.energizedCount++;
+        }
+
+        const joVal = (r.jo || '').trim();
+        const hasValidJo =
+          joVal !== '' &&
+          joVal !== '-' &&
+          joVal.toUpperCase() !== 'FOR PROCESS' &&
+          joVal.toUpperCase() !== '#N/A';
+
+        if (hasValidJo) {
+          entry.existingJos.add(joVal);
+          const seq = extractJoSequence(joVal);
+          if (seq > entry.maxSeq) entry.maxSeq = seq;
+        } else {
+          entry.unassignedJoCount++;
+        }
+
+        if ((r.pwgUpdates || '').trim().toUpperCase().includes('READY FOR AWARD')) {
+          entry.readyForAwardCount++;
+        }
+      }
+
+      // Include sequences from saved JOs in data/job_orders.json so numbers never collide
+      for (const jo of savedJos) {
+        const entry = projectMap.get(jo.project);
+        if (entry) {
+          entry.existingJos.add(jo.joNumber);
+          const seq = extractJoSequence(jo.joNumber);
+          if (seq > entry.maxSeq) entry.maxSeq = seq;
+        }
+      }
+
+      const projects = Array.from(projectMap.values())
+        .sort((a, b) => a.project.localeCompare(b.project))
+        .map((entry) => {
+          const defaultIncharge =
+            Object.entries(entry.inchargeCounts).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+          const code = entry.projectCode || entry.project.slice(0, 4).toUpperCase().replace(/\s+/g, '');
+          const region: JoSheetRegion = entry.areaSpe.toUpperCase().includes('SOUTH')
+            ? 'SouthJO'
+            : 'NorthJO';
+
+          // Merge existing JO count from NorthJO/SouthJO tab for this site code
+          const syncedForSite = syncedSiteCounts.get(code.toUpperCase());
+          if (syncedForSite) {
+            syncedForSite.forEach((joNo) => entry.existingJos.add(joNo));
+          }
+
+          const regionalMax = region === 'SouthJO' ? southMaxSeq : northMaxSeq;
+          const nextSeq = Math.max(regionalMax, entry.maxSeq) + 1;
+          const suggestedJoNumber = `${code}-JO-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
+
+          return {
+            project: entry.project,
+            projectCode: code,
+            developer: entry.developer,
+            areaSpe: entry.areaSpe,
+            region,
+            defaultIncharge,
+            totalUnits: entry.totalUnits,
+            energizedCount: entry.energizedCount,
+            readyForAwardCount: entry.readyForAwardCount,
+            unassignedJoCount: entry.unassignedJoCount,
+            existingJoCount: entry.existingJos.size,
+            nextSequenceNumber: nextSeq,
+            suggestedJoNumber,
+          };
+        });
+
+      const incharges = (cache.summary?.distinctValues?.incharge || []).filter(
+        (v: string) => v && v !== '-' && v !== 'Unassigned'
+      );
+
+      res.json({
+        success: true,
+        projects,
+        incharges,
+        contractors: Array.from(contractorsSet).sort(),
+        northMaxSeq,
+        southMaxSeq,
+        year: currentYear,
+      });
+    } catch (err: any) {
+      console.error('JO metadata error:', err);
+      res.status(500).json({ success: false, error: err.message || 'Failed to compute JO metadata' });
+    }
+  });
+
+  // API Route: Eligible Units for a Project (for picking Block & Lot during JO Creation)
+  app.get('/api/jo/eligible-units', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const records = await ensureCache(token);
+      const project = ((req.query.project as string) || '').trim();
+      const mode = ((req.query.mode as string) || 'ready').trim().toLowerCase();
+      const search = ((req.query.search as string) || '').trim().toLowerCase();
+
+      if (!project) {
+        return res.json({ success: true, records: [], total: 0 });
+      }
+
+      let matched = records.filter(
+        (r) => (r.project || '').trim().toLowerCase() === project.toLowerCase()
+      );
+
+      if (mode === 'ready') {
+        matched = matched.filter((r) => {
+          const joVal = (r.jo || '').trim();
+          const noJo = !joVal || joVal === '-' || joVal.toUpperCase() === 'FOR PROCESS';
+          const isReady = (r.pwgUpdates || '').toUpperCase().includes('READY FOR AWARD');
+          const notEnergized = !(r.unitsStatus || '').toUpperCase().includes('ENERGIZED');
+          return isReady || (noJo && notEnergized);
+        });
+      }
+
+      if (search) {
+        matched = matched.filter(
+          (r) =>
+            (r.block || '').toLowerCase().includes(search) ||
+            (r.lot || '').toLowerCase().includes(search) ||
+            `blk ${r.block} lot ${r.lot}`.toLowerCase().includes(search) ||
+            `b${r.block} l${r.lot}`.toLowerCase().includes(search) ||
+            (r.pwgUpdates || '').toLowerCase().includes(search) ||
+            (r.unitsStatus || '').toLowerCase().includes(search)
+        );
+      }
+
+      // Sort Ready for Award first, then by Block & Lot numerically
+      matched.sort((a, b) => {
+        const aReady = (a.pwgUpdates || '').toUpperCase().includes('READY FOR AWARD') ? 0 : 1;
+        const bReady = (b.pwgUpdates || '').toUpperCase().includes('READY FOR AWARD') ? 0 : 1;
+        if (aReady !== bReady) return aReady - bReady;
+        const blkDiff = (parseInt(a.block, 10) || 0) - (parseInt(b.block, 10) || 0);
+        if (blkDiff !== 0) return blkDiff;
+        return (parseInt(a.lot, 10) || 0) - (parseInt(b.lot, 10) || 0);
+      });
+
+      res.json({
+        success: true,
+        total: matched.length,
+        records: matched.slice(0, 150),
+      });
+    } catch (err: any) {
+      console.error('JO eligible units error:', err);
+      res.status(500).json({ success: false, error: err.message || 'Failed to load eligible units' });
+    }
+  });
+
+  // API Route: List all created Job Orders
+  app.get('/api/jo', (_req: Request, res: Response) => {
+    try {
+      const jobOrders = loadJobOrders().sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      res.json({ success: true, jobOrders });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to fetch Job Orders' });
+    }
+  });
+
+  // API Route: Create a new Job Order
+  app.post('/api/jo', (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const joNumber = String(body.joNumber || '').trim();
+      const project = String(body.project || '').trim();
+      const contractor = String(body.contractor || '').trim();
+      const scopeOfWork = String(body.scopeOfWork || '').trim();
+
+      if (!joNumber) {
+        return res.status(400).json({ success: false, error: 'JO Number is required.' });
+      }
+      if (!project) {
+        return res.status(400).json({ success: false, error: 'Project is required.' });
+      }
+      if (!contractor) {
+        return res.status(400).json({ success: false, error: 'Contractor / Subcontractor is required.' });
+      }
+      if (!scopeOfWork) {
+        return res.status(400).json({ success: false, error: 'Scope of Work is required.' });
+      }
+
+      const rawUnits: StoredJobOrderUnit[] = Array.isArray(body.units)
+        ? body.units
+            .map((u: any, idx: number) => ({
+              id: String(u.id || `u-${Date.now()}-${idx}`),
+              sheetRecordId: u.sheetRecordId ? Number(u.sheetRecordId) : undefined,
+              block: String(u.block || '').trim(),
+              lot: String(u.lot || '').trim(),
+              unitsStatus: String(u.unitsStatus || '').trim(),
+              pwgUpdates: String(u.pwgUpdates || '').trim(),
+              unitCost: Math.max(0, Number(u.unitCost) || 0),
+              notes: String(u.notes || '').trim(),
+            }))
+            .filter((u: StoredJobOrderUnit) => u.block !== '' || u.lot !== '')
+        : [];
+
+      if (rawUnits.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'At least one unit (Block & Lot) must be added to the Job Order.',
+        });
+      }
+
+      const existing = loadJobOrders();
+      if (existing.some((item) => item.joNumber.toLowerCase() === joNumber.toLowerCase())) {
+        return res.status(409).json({
+          success: false,
+          error: `Job Order number "${joNumber}" already exists in the registry.`,
+        });
+      }
+
+      const now = new Date().toISOString();
+      const totalAmount = rawUnits.reduce((sum, u) => sum + (Number(u.unitCost) || 0), 0);
+      const allowedStatuses = ['Draft', 'For Approval', 'Awarded', 'Completed', 'Cancelled'];
+      const status = allowedStatuses.includes(body.status) ? body.status : 'Draft';
+
+      const newJo: StoredJobOrder = {
+        id: `jo_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        joNumber,
+        joDate: String(body.joDate || now.split('T')[0]).trim(),
+        targetCompletionDate: String(body.targetCompletionDate || '').trim(),
+        project,
+        projectCode: String(body.projectCode || '').trim(),
+        developer: String(body.developer || '').trim(),
+        areaSpe: String(body.areaSpe || '').trim(),
+        region:
+          body.region === 'SouthJO' || String(body.areaSpe || '').toUpperCase().includes('SOUTH')
+            ? 'SouthJO'
+            : 'NorthJO',
+        budgetRef: String(body.budgetRef || '').trim(),
+        contractRef: String(body.contractRef || '').trim(),
+        incharge: String(body.incharge || '').trim(),
+        contractor,
+        scopeOfWork,
+        priority: body.priority === 'Priority Move-In' ? 'Priority Move-In' : 'Standard',
+        status,
+        preparedBy: String(body.preparedBy || 'Joshua Sombrero').trim(),
+        checkedBy: String(body.checkedBy || '').trim(),
+        approvedBy: String(body.approvedBy || '').trim(),
+        remarks: String(body.remarks || '').trim(),
+        units: rawUnits,
+        totalUnits: rawUnits.length,
+        totalAmount,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      existing.unshift(newJo);
+      saveJobOrders(existing);
+
+      res.status(201).json({ success: true, jobOrder: newJo });
+    } catch (err: any) {
+      console.error('Create JO error:', err);
+      res.status(500).json({ success: false, error: err.message || 'Failed to create Job Order' });
+    }
+  });
+
+  // API Route: Update an existing Job Order
+  app.patch('/api/jo/:id', (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const body = req.body || {};
+      const existing = loadJobOrders();
+      const idx = existing.findIndex((item) => item.id === id);
+
+      if (idx === -1) {
+        return res.status(404).json({ success: false, error: 'Job Order not found.' });
+      }
+
+      const current = existing[idx];
+      const nextJoNumber =
+        body.joNumber !== undefined ? String(body.joNumber).trim() : current.joNumber;
+
+      if (
+        nextJoNumber.toLowerCase() !== current.joNumber.toLowerCase() &&
+        existing.some((item) => item.id !== id && item.joNumber.toLowerCase() === nextJoNumber.toLowerCase())
+      ) {
+        return res.status(409).json({
+          success: false,
+          error: `Job Order number "${nextJoNumber}" already exists.`,
+        });
+      }
+
+      const nextUnits: StoredJobOrderUnit[] = Array.isArray(body.units)
+        ? body.units
+            .map((u: any, uIdx: number) => ({
+              id: String(u.id || `u-${Date.now()}-${uIdx}`),
+              sheetRecordId: u.sheetRecordId ? Number(u.sheetRecordId) : undefined,
+              block: String(u.block || '').trim(),
+              lot: String(u.lot || '').trim(),
+              unitsStatus: String(u.unitsStatus || '').trim(),
+              pwgUpdates: String(u.pwgUpdates || '').trim(),
+              unitCost: Math.max(0, Number(u.unitCost) || 0),
+              notes: String(u.notes || '').trim(),
+            }))
+            .filter((u: StoredJobOrderUnit) => u.block !== '' || u.lot !== '')
+        : current.units;
+
+      const allowedStatuses = ['Draft', 'For Approval', 'Awarded', 'Completed', 'Cancelled'];
+      const nextStatus =
+        body.status && allowedStatuses.includes(body.status) ? body.status : current.status;
+
+      const updated: StoredJobOrder = {
+        ...current,
+        joNumber: nextJoNumber || current.joNumber,
+        joDate: body.joDate !== undefined ? String(body.joDate).trim() : current.joDate,
+        targetCompletionDate:
+          body.targetCompletionDate !== undefined
+            ? String(body.targetCompletionDate).trim()
+            : current.targetCompletionDate,
+        project: body.project !== undefined ? String(body.project).trim() : current.project,
+        projectCode:
+          body.projectCode !== undefined ? String(body.projectCode).trim() : current.projectCode,
+        developer: body.developer !== undefined ? String(body.developer).trim() : current.developer,
+        areaSpe: body.areaSpe !== undefined ? String(body.areaSpe).trim() : current.areaSpe,
+        region:
+          body.region === 'NorthJO' || body.region === 'SouthJO'
+            ? body.region
+            : current.region,
+        budgetRef:
+          body.budgetRef !== undefined ? String(body.budgetRef).trim() : current.budgetRef,
+        contractRef:
+          body.contractRef !== undefined ? String(body.contractRef).trim() : current.contractRef,
+        incharge: body.incharge !== undefined ? String(body.incharge).trim() : current.incharge,
+        contractor:
+          body.contractor !== undefined ? String(body.contractor).trim() : current.contractor,
+        scopeOfWork:
+          body.scopeOfWork !== undefined ? String(body.scopeOfWork).trim() : current.scopeOfWork,
+        priority:
+          body.priority === 'Priority Move-In'
+            ? 'Priority Move-In'
+            : body.priority === 'Standard'
+            ? 'Standard'
+            : current.priority,
+        status: nextStatus,
+        preparedBy:
+          body.preparedBy !== undefined ? String(body.preparedBy).trim() : current.preparedBy,
+        checkedBy:
+          body.checkedBy !== undefined ? String(body.checkedBy).trim() : current.checkedBy,
+        approvedBy:
+          body.approvedBy !== undefined ? String(body.approvedBy).trim() : current.approvedBy,
+        remarks: body.remarks !== undefined ? String(body.remarks).trim() : current.remarks,
+        units: nextUnits,
+        totalUnits: nextUnits.length,
+        totalAmount: nextUnits.reduce((sum, u) => sum + (Number(u.unitCost) || 0), 0),
+        updatedAt: new Date().toISOString(),
+      };
+
+      existing[idx] = updated;
+      saveJobOrders(existing);
+
+      res.json({ success: true, jobOrder: updated });
+    } catch (err: any) {
+      console.error('Update JO error:', err);
+      res.status(500).json({ success: false, error: err.message || 'Failed to update Job Order' });
+    }
+  });
+
+  // API Route: Delete a Job Order
+  app.delete('/api/jo/:id', (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const existing = loadJobOrders();
+      const next = existing.filter((item) => item.id !== id);
+      if (next.length === existing.length) {
+        return res.status(404).json({ success: false, error: 'Job Order not found.' });
+      }
+      saveJobOrders(next);
+      res.json({ success: true });
+    } catch (err: any) {
+      console.error('Delete JO error:', err);
+      res.status(500).json({ success: false, error: err.message || 'Failed to delete Job Order' });
+    }
+  });
+
 export default app;
 
 // Standalone server lifecycle (used for local development and non-serverless Node hosting)
 export async function startStandaloneServer() {
   const { port, host } = getServerConfig();
+
+  // Ensure unmatched /api/* routes ALWAYS return JSON (never fall through to index.html)
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ success: false, error: 'API endpoint not found.' });
+  });
 
   // Mount Vite or Static Files
   if (process.env.NODE_ENV !== 'production') {
@@ -2033,7 +5160,10 @@ export async function startStandaloneServer() {
   setInterval(async () => {
     try {
       await ensureCache(undefined, true);
-      console.log(`[Auto-sync] Successfully re-synced ${cache.records.length} records from Google Sheets`);
+      await ensureJoSheetsCache(undefined, true);
+      console.log(
+        `[Auto-sync] Re-synced ${cache.records.length} DATA records, ${joSheetsCache.northJo.length} NorthJO, ${joSheetsCache.southJo.length} SouthJO`
+      );
     } catch (err: any) {
       console.error('[Auto-sync] Background re-fetch failed (retaining existing data):', err.message);
     }

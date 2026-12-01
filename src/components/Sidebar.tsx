@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   LayoutDashboard,
@@ -12,11 +12,20 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   FileText,
+  FolderOpen,
+  FilePlus2,
+  ChevronDown,
 } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { ConnectionStatus } from '../lib/types';
 
-export type ActiveTab = 'dashboard' | 'reports' | 'directory' | 'projects' | 'settings';
+export type ActiveTab =
+  | 'dashboard'
+  | 'reports'
+  | 'directory'
+  | 'projects'
+  | 'jo-creation'
+  | 'settings';
 
 interface SidebarProps {
   activeTab: ActiveTab;
@@ -45,7 +54,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isCollapsed,
   onToggleCollapse,
 }) => {
-  const navItems = [
+  const [isPwgDocsOpen, setIsPwgDocsOpen] = useState(true);
+  const isPwgDocsActive = activeTab === 'jo-creation';
+
+  const mainNavItems = [
     {
       id: 'dashboard' as ActiveTab,
       label: 'Dashboard',
@@ -70,6 +82,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Building2,
       badge: '37',
     },
+  ];
+
+  const bottomNavItems = [
     {
       id: 'settings' as ActiveTab,
       label: 'Database Sync',
@@ -182,7 +197,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Navigation Items */}
         <nav className="flex-1 px-2.5 py-4 space-y-1.5 overflow-y-auto">
-          {navItems.map((item) => {
+          {mainNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
             return (
@@ -216,6 +231,98 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     {item.badge}
                   </span>
                 )}
+              </button>
+            );
+          })}
+
+          {/* PWG Documentation Module (Expandable Parent + JO Creation Sub-item) */}
+          <div className="pt-1 space-y-1">
+            <button
+              type="button"
+              onClick={() => {
+                if (isCollapsed) {
+                  onTabChange('jo-creation');
+                  onCloseMobile();
+                } else {
+                  setIsPwgDocsOpen((prev) => !prev);
+                }
+              }}
+              title={isCollapsed ? 'PWG Documentation — JO Creation' : undefined}
+              className={`w-full flex items-center rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                isCollapsed ? 'justify-center p-2.5' : 'justify-between px-3 py-2.5'
+              } ${
+                isPwgDocsActive && isCollapsed
+                  ? 'bg-[#2563EB] text-white font-bold shadow-md shadow-[#2563EB]/30'
+                  : isPwgDocsActive
+                  ? 'bg-white/10 text-white font-bold'
+                  : 'text-slate-200 hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <FolderOpen
+                  className={`w-4 h-4 shrink-0 ${
+                    isPwgDocsActive ? 'text-[#38bdf8]' : 'text-slate-300'
+                  }`}
+                />
+                {!isCollapsed && <span className="truncate">PWG Documentation</span>}
+              </div>
+              {!isCollapsed && (
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-150 shrink-0 ${
+                    isPwgDocsOpen ? 'rotate-180 text-white' : ''
+                  }`}
+                />
+              )}
+            </button>
+
+            {!isCollapsed && isPwgDocsOpen && (
+              <div className="pl-4 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTabChange('jo-creation');
+                    onCloseMobile();
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                    activeTab === 'jo-creation'
+                      ? 'bg-[#2563EB] text-white font-bold shadow-md shadow-[#2563EB]/30'
+                      : 'text-slate-300 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <FilePlus2
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      activeTab === 'jo-creation' ? 'text-white' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>JO Creation</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {bottomNavItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => {
+                  onTabChange(item.id);
+                  onCloseMobile();
+                }}
+                title={isCollapsed ? item.label : undefined}
+                className={`w-full flex items-center rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                  isCollapsed ? 'justify-center p-2.5' : 'justify-between px-3 py-2.5'
+                } ${
+                  isActive
+                    ? 'bg-[#2563EB] text-white font-bold shadow-md shadow-[#2563EB]/30'
+                    : 'text-slate-200 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-white' : 'text-slate-300'}`} />
+                  {!isCollapsed && <span>{item.label}</span>}
+                </div>
               </button>
             );
           })}

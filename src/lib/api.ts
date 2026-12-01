@@ -8,6 +8,11 @@ import {
   AnalyticsData,
   DrilldownTarget,
   DrilldownData,
+  JobOrderRecord,
+  JoProjectMeta,
+  JoSheetRegion,
+  SyncedJoRecord,
+  SyncedJoSheetsResponse,
 } from './types';
 
 export async function fetchSummary(): Promise<{ summary: SummaryData; status: { lastUpdated: number; totalRecords: number } }> {
@@ -265,4 +270,333 @@ export async function fetchConnectionStatus(): Promise<ConnectionStatus> {
   }
   return res.json();
 }
+
+export async function fetchJoMeta(): Promise<{
+  projects: JoProjectMeta[];
+  incharges: string[];
+  contractors: string[];
+  northMaxSeq: number;
+  southMaxSeq: number;
+  year: number;
+}> {
+  const token = getAccessToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch('/api/jo/meta', { headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to load Job Order project metadata');
+  }
+  return res.json();
+}
+
+async function parseApiJsonResponse<T = any>(
+  res: Response,
+  fallbackError: string
+): Promise<T> {
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html');
+
+  if (looksLikeHtml) {
+    const err: any = new Error(
+      res.status >= 500
+        ? 'The server took too long to respond from Google Sheets. Please try again or sign in with Google for faster sync.'
+        : fallbackError
+    );
+    err.status = res.status;
+    err.isHtmlResponse = true;
+    throw err;
+  }
+
+  let parsed: any = {};
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      const err: any = new Error(fallbackError);
+      err.status = res.status;
+      throw err;
+    }
+  }
+
+  if (!res.ok) {
+    const err: any = new Error(parsed?.error || fallbackError);
+    err.needsAuth = Boolean(parsed?.needsAuth || res.status === 401 || res.status === 403);
+    err.needsConsent = Boolean(parsed?.needsConsent);
+    err.status = res.status;
+    throw err;
+  }
+
+  return parsed as T;
+}
+
+export async function fetchSyncedJoSheets(
+  forceRefresh = false,
+  explicitToken?: string | null
+): Promise<SyncedJoSheetsResponse> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const url = forceRefresh ? '/api/jo/sheets?refresh=true' : '/api/jo/sheets';
+  const res = await fetch(url, { headers });
+  return parseApiJsonResponse<SyncedJoSheetsResponse>(
+    res,
+    'Failed to sync WebNorth and WebSouth sheets'
+  );
+}
+
+export async function refreshSyncedJoSheets(
+  explicitToken?: string | null
+): Promise<SyncedJoSheetsResponse> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch('/api/jo/sheets/refresh', {
+    method: 'POST',
+    headers,
+  });
+  return parseApiJsonResponse<SyncedJoSheetsResponse>(
+    res,
+    'Failed to refresh WebNorth and WebSouth sheets'
+  );
+}
+
+export async function approveSyncedJoRecord(
+  region: JoSheetRegion,
+  joNo: string,
+  rowNumber?: number,
+  explicitToken?: string | null
+): Promise<{
+  success: boolean;
+  updatedRecord: SyncedJoRecord | null;
+  targetColumn?: string;
+  approvedBy?: string;
+  syncedToGoogleSheet?: boolean;
+  sheetSyncError?: string | null;
+  dateApproved?: string;
+  sheets: SyncedJoSheetsResponse;
+}> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch('/api/jo/sheets/approve', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ region, joNo, rowNumber }),
+  });
+
+  return parseApiJsonResponse(
+    res,
+    'Failed to approve Job Order in Google Sheets'
+  );
+}
+
+export async function removeJoSheetApproval(
+  region: JoSheetRegion,
+  joNo: string,
+  rowNumber?: number,
+  explicitToken?: string | null
+): Promise<{
+  success: boolean;
+  clearedJoNo?: string;
+  targetColumn?: string;
+  syncedToGoogleSheet?: boolean;
+  updatedRecord: SyncedJoRecord | null;
+  sheets: SyncedJoSheetsResponse;
+}> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch('/api/jo/sheets/unapprove', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ region, joNo, rowNumber }),
+  });
+
+  return parseApiJsonResponse(
+    res,
+    'Failed to remove Job Order approval in Google Sheets'
+  );
+}
+
+export async function updateJoApprovalWebhook(
+  approvalWebhookUrl: string,
+  explicitToken?: string | null
+): Promise<{
+  success: boolean;
+  syncedCount?: number;
+  failedCount?: number;
+  lastError?: string | null;
+  sheets: SyncedJoSheetsResponse;
+}> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch('/api/jo/sheets/webhook', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ approvalWebhookUrl }),
+  });
+
+  return parseApiJsonResponse(
+    res,
+    'Failed to save Google Apps Script Web App URL'
+  );
+}
+
+export async function syncPendingJoApprovals(
+  explicitToken?: string | null
+): Promise<{
+  success: boolean;
+  syncedCount: number;
+  failedCount: number;
+  lastError?: string | null;
+  sheets: SyncedJoSheetsResponse;
+}> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch('/api/jo/sheets/sync-pending', {
+    method: 'POST',
+    headers,
+  });
+
+  return parseApiJsonResponse(
+    res,
+    'Failed to sync pending approvals to Google Sheets'
+  );
+}
+
+export async function updateJoDataSource(
+  spreadsheetUrlOrId: string,
+  northSheetName = 'WebNorth',
+  southSheetName = 'WebSouth',
+  explicitToken?: string | null
+): Promise<SyncedJoSheetsResponse> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch('/api/jo/source', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      spreadsheetUrlOrId,
+      northSheetName,
+      southSheetName,
+    }),
+  });
+
+  return parseApiJsonResponse<SyncedJoSheetsResponse>(
+    res,
+    'Failed to connect JO Creation Google Sheet'
+  );
+}
+
+export async function fetchJoEligibleUnits(
+  project: string,
+  mode: 'ready' | 'all' = 'ready',
+  search = ''
+): Promise<{ records: SheetRecord[]; total: number }> {
+  const token = getAccessToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const params = new URLSearchParams();
+  if (project) params.set('project', project);
+  params.set('mode', mode);
+  if (search) params.set('search', search);
+
+  const res = await fetch(`/api/jo/eligible-units?${params.toString()}`, { headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to load project units');
+  }
+  return res.json();
+}
+
+export async function fetchJobOrders(): Promise<JobOrderRecord[]> {
+  const res = await fetch('/api/jo');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to load Job Orders');
+  }
+  const data = await res.json();
+  return data.jobOrders || [];
+}
+
+export async function createJobOrder(
+  payload: Omit<JobOrderRecord, 'id' | 'createdAt' | 'updatedAt' | 'totalUnits' | 'totalAmount'>
+): Promise<JobOrderRecord> {
+  const res = await fetch('/api/jo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to create Job Order');
+  }
+  const data = await res.json();
+  return data.jobOrder;
+}
+
+export async function updateJobOrder(
+  id: string,
+  payload: Partial<Omit<JobOrderRecord, 'id' | 'createdAt'>>
+): Promise<JobOrderRecord> {
+  const res = await fetch(`/api/jo/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to update Job Order');
+  }
+  const data = await res.json();
+  return data.jobOrder;
+}
+
+export async function deleteJobOrder(id: string): Promise<void> {
+  const res = await fetch(`/api/jo/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to delete Job Order');
+  }
+}
+
 

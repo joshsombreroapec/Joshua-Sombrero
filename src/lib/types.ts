@@ -326,3 +326,136 @@ export interface CumulativeKpiMatrixData {
   lastUpdated: number;
 }
 
+export type JobOrderStatus = 'Draft' | 'For Approval' | 'Awarded' | 'Completed' | 'Cancelled';
+
+export type JoSheetRegion = 'NorthJO' | 'SouthJO';
+
+export interface SyncedJoRecord {
+  id: string;
+  region: JoSheetRegion;
+  rowNumber: number;
+  site: string;
+  projectName: string;
+  contractor: string;
+  budgetRef: string;
+  joDate: string;
+  dateApproved: string;
+  joNo: string;
+  contractRef: string;
+  noOfUnits: number;
+  energized: number;
+  ongoing: number;
+  percentage: number;
+  date100: string;
+  totalPendingOldJo: number;
+  remarks: string;
+  joshValidation: string;
+  engrOtanApproval: string;
+  webAppApproval: string;
+  webAppApprovalCol: string;
+  webAppApprovalSynced?: boolean;
+}
+
+export interface SyncedJoSummary {
+  totalJos: number;
+  northCount: number;
+  southCount: number;
+  totalUnits: number;
+  totalEnergized: number;
+  totalOngoing: number;
+  approvedCount: number;
+  forClarificationCount: number;
+  proceedForApprovalCount: number;
+  pendingApprovalCount: number;
+  northMaxSeq: number;
+  southMaxSeq: number;
+  distinctSites: string[];
+  distinctContractors: string[];
+  distinctValidations: string[];
+  distinctApprovals: string[];
+}
+
+export interface JoSourceConfigStatus {
+  spreadsheetId: string;
+  northSheetName: string;
+  southSheetName: string;
+  matchedNorthSheet?: string | null;
+  matchedSouthSheet?: string | null;
+  availableTabs: string[];
+  missingTabs: string[];
+  needsAuth?: boolean;
+  syncNotice?: string | null;
+  sheetWriteConfigured?: boolean;
+  sheetWriteMethod?: 'service_account' | 'webhook' | 'none';
+  sheetWriteWarning?: string | null;
+  pendingSheetSyncCount?: number;
+}
+
+export interface SyncedJoSheetsResponse {
+  success: boolean;
+  spreadsheetId: string;
+  northJo: SyncedJoRecord[];
+  southJo: SyncedJoRecord[];
+  records: SyncedJoRecord[];
+  summary: SyncedJoSummary;
+  sourceConfig?: JoSourceConfigStatus;
+  lastSynced: string;
+}
+
+export interface JobOrderUnitItem {
+  id: string;
+  sheetRecordId?: number;
+  block: string;
+  lot: string;
+  unitsStatus?: string;
+  pwgUpdates?: string;
+  unitCost: number;
+  notes?: string;
+}
+
+export interface JobOrderRecord {
+  id: string;
+  joNumber: string;
+  joDate: string;
+  targetCompletionDate: string;
+  project: string;
+  projectCode: string;
+  developer: string;
+  areaSpe: string;
+  region?: JoSheetRegion;
+  budgetRef?: string;
+  contractRef?: string;
+  incharge: string;
+  contractor: string;
+  scopeOfWork: string;
+  priority: 'Standard' | 'Priority Move-In';
+  status: JobOrderStatus;
+  preparedBy: string;
+  checkedBy: string;
+  approvedBy: string;
+  remarks: string;
+  units: JobOrderUnitItem[];
+  totalUnits: number;
+  totalAmount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JoProjectMeta {
+  project: string;
+  projectCode: string;
+  developer: string;
+  areaSpe: string;
+  region: JoSheetRegion;
+  defaultIncharge: string;
+  totalUnits: number;
+  energizedCount: number;
+  readyForAwardCount: number;
+  unassignedJoCount: number;
+  existingJoCount: number;
+  nextSequenceNumber: number;
+  suggestedJoNumber: string;
+}
+
+
+

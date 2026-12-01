@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { User } from 'firebase/auth';
-import { googleSignIn, logout } from '../lib/auth';
+import { getAccessToken, googleSignIn, logout, subscribeAccessToken } from '../lib/auth';
 import { LogOut, User as UserIcon, ShieldCheck } from 'lucide-react';
 
 interface GoogleSignInButtonProps {
@@ -12,18 +12,27 @@ interface GoogleSignInButtonProps {
 export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ user, onAuthChange, compact = false }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hasSheetsToken, setHasSheetsToken] = useState<boolean>(() => Boolean(getAccessToken()));
+
+  useEffect(() => {
+    return subscribeAccessToken((hasToken) => {
+      setHasSheetsToken(hasToken);
+    });
+  }, []);
 
   const handleSignIn = async () => {
     setIsLoading(true);
     setError(null);
     try {
       const res = await googleSignIn();
-      if (res && onAuthChange) {
+      if (!res) {
+        return;
+      }
+      if (onAuthChange) {
         onAuthChange(res.user);
       }
     } catch (err: any) {
-      console.error('Sign in failed:', err);
-      setError(err.message || 'Failed to authenticate with Google');
+      setError(err?.message || 'Failed to authenticate with Google');
     } finally {
       setIsLoading(false);
     }
@@ -54,9 +63,21 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ user, on
             )}
             <div className="truncate text-xs">
               <p className="font-semibold text-white truncate">{user.displayName || user.email}</p>
-              <span className="flex items-center gap-1 text-[10px] text-emerald-400 font-bold">
-                <ShieldCheck className="w-3 h-3" /> Sheets Connected
-              </span>
+              {hasSheetsToken ? (
+                <span className="flex items-center gap-1 text-[10px] text-emerald-400 font-bold">
+                  <ShieldCheck className="w-3 h-3" /> Sheets Connected
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  onClick={handleSignIn}
+                  className="flex items-center gap-1 text-[10px] text-amber-300 hover:text-amber-200 font-bold cursor-pointer disabled:opacity-50"
+                >
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>{isLoading ? 'Connecting...' : 'Authorize Sheets'}</span>
+                </button>
+              )}
             </div>
           </div>
           <button
@@ -83,6 +104,16 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ user, on
           <p className="text-sm font-bold text-[#1E293B] truncate">{user.displayName || 'Authorized User'}</p>
           <p className="text-xs text-[#334155] truncate font-semibold">{user.email}</p>
         </div>
+        {!hasSheetsToken && (
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={handleSignIn}
+            className="text-xs bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold px-2.5 py-1 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {isLoading ? 'Connecting...' : 'Authorize'}
+          </button>
+        )}
         <button
           onClick={handleSignOut}
           className="text-xs text-[#334155] hover:text-red-600 font-semibold px-2 py-1 rounded hover:bg-slate-100 flex items-center gap-1 transition-colors cursor-pointer"

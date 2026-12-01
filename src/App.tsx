@@ -38,6 +38,9 @@ const ProjectsView = React.lazy(() =>
 const ConnectionView = React.lazy(() =>
   import('./components/ConnectionView').then((m) => ({ default: m.ConnectionView }))
 );
+const PwgDocumentationView = React.lazy(() =>
+  import('./components/PwgDocumentationView').then((m) => ({ default: m.PwgDocumentationView }))
+);
 const RecordDetailModal = React.lazy(() =>
   import('./components/RecordDetailModal').then((m) => ({ default: m.RecordDetailModal }))
 );
@@ -301,6 +304,8 @@ export default function App() {
                     ? 'Units Directory'
                     : activeTab === 'projects'
                     ? 'Project Developments'
+                    : activeTab === 'jo-creation'
+                    ? 'PWG Documentation · JO Creation'
                     : activeTab === 'settings'
                     ? 'Sync & Connection'
                     : 'Individual Energization Database'}
@@ -407,6 +412,8 @@ export default function App() {
                 onSelectProject={handleSelectProject}
               />
             )}
+
+            {activeTab === 'jo-creation' && <PwgDocumentationView />}
 
             {activeTab === 'settings' && (
               <ConnectionView
