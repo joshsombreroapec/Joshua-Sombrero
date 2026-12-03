@@ -434,7 +434,8 @@ export async function removeJoSheetApproval(
   joNo: string,
   rowNumber?: number,
   explicitToken?: string | null,
-  approverEmail?: string | null
+  approverEmail?: string | null,
+  dbOnlyPending = false
 ): Promise<{
   success: boolean;
   clearedJoNo?: string;
@@ -459,6 +460,7 @@ export async function removeJoSheetApproval(
       joNo,
       rowNumber,
       ...(approverEmail ? { approverEmail } : {}),
+      ...(dbOnlyPending ? { dbOnlyPending: true } : {}),
     }),
   });
 
@@ -498,8 +500,55 @@ export async function updateJoApprovalWebhook(
   );
 }
 
-export async function syncPendingJoApprovals(
+export interface ReconcilableJoApprovalItem {
+  spreadsheetId?: string;
+  region: JoSheetRegion;
+  joNo: string;
+  rowNumber?: number;
+  targetColumn?: string;
+  approvedByName?: string;
+  syncedToGoogleSheet?: boolean;
+}
+
+export async function reconcileJoApprovalsWithServer(
+  approvals: ReconcilableJoApprovalItem[],
   explicitToken?: string | null
+): Promise<{
+  success: boolean;
+  syncedCount: number;
+  failedCount: number;
+  syncedItems: Array<{
+    region: JoSheetRegion;
+    joNo: string;
+    rowNumber: number;
+    targetColumn: string;
+  }>;
+  lastError?: string | null;
+  sheets: SyncedJoSheetsResponse;
+}> {
+  const token = explicitToken || getAccessToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch('/api/jo/sheets/reconcile', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ approvals }),
+  });
+
+  return parseApiJsonResponse(
+    res,
+    'Failed to reconcile live approvals with server'
+  );
+}
+
+export async function syncPendingJoApprovals(
+  explicitToken?: string | null,
+  approvals: ReconcilableJoApprovalItem[] = []
 ): Promise<{
   success: boolean;
   syncedCount: number;
@@ -518,6 +567,7 @@ export async function syncPendingJoApprovals(
   const res = await fetch('/api/jo/sheets/sync-pending', {
     method: 'POST',
     headers,
+    body: JSON.stringify({ approvals }),
   });
 
   return parseApiJsonResponse(

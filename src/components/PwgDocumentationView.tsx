@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Download,
   RotateCw,
@@ -8,10 +9,7 @@ import {
   X,
   RotateCcw,
   ShieldCheck,
-  Link2,
-  Copy,
-  Check,
-  RefreshCw,
+  Database,
   Lock,
   Eye,
   EyeOff,
@@ -26,98 +24,32 @@ import {
   verifyJoApprovalPassword,
   approveSyncedJoRecord,
   removeJoSheetApproval,
-  updateJoApprovalWebhook,
-  syncPendingJoApprovals,
+  reconcileJoApprovalsWithServer,
 } from '../lib/api';
 import {
+  auth,
   clearAccessToken,
   getAccessToken,
   getCurrentUserEmail,
   googleSignIn,
   subscribeAccessToken,
 } from '../lib/auth';
+import {
+  FirestoreJoApproval,
+  canUseLiveFirestoreSync,
+  isAuthorizedApproverEmail,
+  markJoApprovalSheetSyncedInFirestore,
+  removeJoApprovalFromFirestore,
+  saveJoApprovalToFirestore,
+  subscribeJoApprovals,
+} from '../lib/firebase';
 import { parseMultiFilter } from '../lib/filterUtils';
 import {
   MultiSelectCheckboxFilter,
   ActiveFilterChips,
 } from './MultiSelectCheckboxFilter';
 
-const APPS_SCRIPT_APPROVAL_CODE = `function doPost(e) {
-  try {
-    var data = JSON.parse(e.postData.contents || '{}');
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var sheetName = data.sheetName || 'WebNorth';
-    var sheet = ss.getSheetByName(sheetName);
-    if (!sheet) {
-      return ContentService.createTextOutput(JSON.stringify({ success: false, error: 'Sheet not found: ' + sheetName }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    var values = sheet.getDataRange().getValues();
-    var headerRowIdx = 0;
-    var joColIdx = -1;
-    var webAppColIdx = -1;
-    var otanColIdx = -1;
-
-    for (var r = 0; r < Math.min(values.length, 5); r++) {
-      var headers = values[r].map(function(h) { return String(h || '').trim().toUpperCase().replace(/\\s+/g, ' '); });
-      var foundJo = headers.indexOf('JO NO');
-      if (foundJo === -1) foundJo = headers.indexOf('JO NUMBER');
-      if (foundJo !== -1) {
-        headerRowIdx = r;
-        joColIdx = foundJo;
-        for (var c = 0; c < headers.length; c++) {
-          if (headers[c].indexOf('WEB APP APPROVAL') !== -1) {
-            webAppColIdx = c;
-          }
-          if (headers[c].indexOf('ENGR OTAN APPROVAL') !== -1 || headers[c].indexOf('ENGR. OTAN APPROVAL') !== -1 || headers[c].indexOf('OTAN APPROVAL') !== -1) {
-            otanColIdx = c;
-          }
-        }
-        break;
-      }
-    }
-
-    if (joColIdx === -1) {
-      return ContentService.createTextOutput(JSON.stringify({ success: false, error: 'JO NO column not found' }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    var targetColIdx = webAppColIdx !== -1 ? webAppColIdx : (otanColIdx !== -1 ? otanColIdx + 1 : 16); // Column Q (1-based col 17)
-    var joNo = String(data.joNo || '').trim().toUpperCase();
-    var targetRow = -1;
-
-    for (var i = headerRowIdx + 1; i < values.length; i++) {
-      if (String(values[i][joColIdx] || '').trim().toUpperCase() === joNo) {
-        targetRow = i + 1;
-        break;
-      }
-    }
-
-    if (targetRow === -1 && Number(data.rowNumber) > headerRowIdx + 1) {
-      targetRow = Number(data.rowNumber);
-    }
-
-    if (targetRow === -1) {
-      return ContentService.createTextOutput(JSON.stringify({ success: false, error: 'JO not found: ' + joNo }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    var headerCell = sheet.getRange(headerRowIdx + 1, targetColIdx + 1);
-    if (!String(headerCell.getValue() || '').trim()) {
-      headerCell.setValue('WEB APP APPROVAL');
-    }
-
-    sheet.getRange(targetRow, targetColIdx + 1).setValue(data.value !== undefined ? data.value : 'APPROVED');
-    SpreadsheetApp.flush();
-
-    return ContentService.createTextOutput(JSON.stringify({ success: true, joNo: joNo, row: targetRow }))
-      .setMimeType(ContentService.MimeType.JSON);
-  } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ success: false, error: String(err) }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-}`;
+const DEFAULT_JO_SPREADSHEET_ID = '1pWrABJLlKYkCwarx-Q3LTtYQEBNUHb6rGUckfZD9FM8';
 
 const getTodayIso = () => new Date().toISOString().split('T')[0];
 
@@ -190,17 +122,24 @@ export const PwgDocumentationView: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Real-time sheet sync controls
+  // Automatic live Firebase database & Sheet sync state
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(() => auth.currentUser);
+  const [firestoreApprovals, setFirestoreApprovals] = useState<FirestoreJoApproval[]>([]);
   const [hasGoogleSession, setHasGoogleSession] = useState<boolean>(() => Boolean(getAccessToken()));
-  const [showLiveSyncSetup, setShowLiveSyncSetup] = useState(false);
-  const [webhookInput, setWebhookInput] = useState('');
-  const [isSavingWebhook, setIsSavingWebhook] = useState(false);
-  const [isSyncingPending, setIsSyncingPending] = useState(false);
+  const [isConnectingDb, setIsConnectingDb] = useState(false);
   const [isRefreshingSheet, setIsRefreshingSheet] = useState(false);
-  const [copiedScript, setCopiedScript] = useState(false);
 
   const syncedModalPreviewRef = useRef<HTMLDivElement>(null);
   const isApprovingRef = useRef(false);
+  const lastReconciledSigRef = useRef('');
+
+  const isLiveDbConnected = Boolean(
+    firebaseUser &&
+      firebaseUser.emailVerified &&
+      isAuthorizedApproverEmail(firebaseUser.email)
+  );
+  const activeSpreadsheetId =
+    syncedData?.spreadsheetId || DEFAULT_JO_SPREADSHEET_ID;
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -231,10 +170,39 @@ export const PwgDocumentationView: React.FC = () => {
   );
 
   useEffect(() => {
-    return subscribeAccessToken((hasToken) => {
+    const unsubToken = subscribeAccessToken((hasToken) => {
       setHasGoogleSession(hasToken);
     });
+    const unsubAuth = onAuthStateChanged(auth, (u) => {
+      setFirebaseUser(u);
+      if (!u) {
+        setFirestoreApprovals([]);
+      }
+    });
+    return () => {
+      unsubToken();
+      unsubAuth();
+    };
   }, []);
+
+  // Automatically subscribe live to Cloud Firestore /jo_approvals when authenticated
+  useEffect(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified || !isAuthorizedApproverEmail(firebaseUser.email)) {
+      return;
+    }
+
+    const unsubDb = subscribeJoApprovals(
+      activeSpreadsheetId,
+      (items) => {
+        setFirestoreApprovals(items);
+      },
+      (err) => {
+        console.warn('Firestore live approval sync notice:', err.message);
+      }
+    );
+
+    return () => unsubDb();
+  }, [firebaseUser, activeSpreadsheetId]);
 
   useEffect(() => {
     loadSyncedSheets(false);
@@ -263,10 +231,141 @@ export const PwgDocumentationView: React.FC = () => {
     };
   }, [loadSyncedSheets]);
 
-  // Keep open drilldown modal synced whenever Google Sheet refreshes in the background
+  // Reconcile live Firestore approvals with server cache and Google Sheets Column Q automatically
   useEffect(() => {
-    if (!previewingSyncedJo || !syncedData) return;
-    const pool = previewingSyncedJo.region === 'NorthJO' ? syncedData.northJo : syncedData.southJo;
+    if (!syncedData) return;
+    if (firestoreApprovals.length === 0) return;
+
+    const sig = `${activeSpreadsheetId}|${hasGoogleSession ? 'oauth' : 'noauth'}|${firestoreApprovals
+      .map((a) => `${a.id}:${a.syncedToGoogleSheet ? 1 : 0}`)
+      .sort()
+      .join(',')}`;
+
+    if (lastReconciledSigRef.current === sig) return;
+    lastReconciledSigRef.current = sig;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const sheetRowsMap = new Map<string, SyncedJoRecord>();
+        for (const r of [...syncedData.northJo, ...syncedData.southJo]) {
+          if (r.joNo) {
+            sheetRowsMap.set(`${r.region}::${r.joNo.trim().toUpperCase()}`, r);
+          }
+        }
+
+        for (const fsItem of firestoreApprovals) {
+          const sheetRow = sheetRowsMap.get(
+            `${fsItem.region}::${fsItem.joNo.trim().toUpperCase()}`
+          );
+          if (
+            sheetRow &&
+            sheetRow.webAppApprovalSynced &&
+            isWebAppApproved(sheetRow) &&
+            !fsItem.syncedToGoogleSheet
+          ) {
+            await markJoApprovalSheetSyncedInFirestore({
+              spreadsheetId: activeSpreadsheetId,
+              region: fsItem.region,
+              joNo: fsItem.joNo,
+              rowNumber: sheetRow.rowNumber,
+              targetColumn: sheetRow.webAppApprovalCol || fsItem.targetColumn,
+            });
+          }
+        }
+
+        const res = await reconcileJoApprovalsWithServer(
+          firestoreApprovals.map((a) => ({
+            spreadsheetId: a.spreadsheetId,
+            region: a.region,
+            joNo: a.joNo,
+            rowNumber: a.rowNumber,
+            targetColumn: a.targetColumn,
+            approvedByName: a.approvedByName,
+            syncedToGoogleSheet: a.syncedToGoogleSheet,
+          })),
+          getAccessToken()
+        );
+        if (cancelled) return;
+
+        if (res.syncedCount > 0 && res.sheets) {
+          setSyncedData(res.sheets);
+        }
+
+        if (res.syncedItems && res.syncedItems.length > 0 && canUseLiveFirestoreSync()) {
+          for (const syncedItem of res.syncedItems) {
+            const matchFs = firestoreApprovals.find(
+              (f) =>
+                f.region === syncedItem.region &&
+                f.joNo.trim().toUpperCase() === syncedItem.joNo.trim().toUpperCase() &&
+                !f.syncedToGoogleSheet
+            );
+            if (matchFs) {
+              await markJoApprovalSheetSyncedInFirestore({
+                spreadsheetId: activeSpreadsheetId,
+                region: syncedItem.region,
+                joNo: syncedItem.joNo,
+                rowNumber: syncedItem.rowNumber || matchFs.rowNumber,
+                targetColumn: syncedItem.targetColumn || matchFs.targetColumn,
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Background Firestore approval reconciliation notice:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [syncedData, firestoreApprovals, hasGoogleSession, activeSpreadsheetId]);
+
+  const firestoreApprovalMap = useMemo(() => {
+    const map = new Map<string, FirestoreJoApproval>();
+    for (const item of firestoreApprovals) {
+      map.set(`${item.region}::${item.joNo.trim().toUpperCase()}`, item);
+    }
+    return map;
+  }, [firestoreApprovals]);
+
+  // Merge live Cloud Firestore approvals cleanly on top of sheet rows so updates reflect immediately
+  const mergedSyncedData = useMemo(() => {
+    if (!syncedData) return null;
+    if (firestoreApprovalMap.size === 0) return syncedData;
+
+    const mergeRecord = (rec: SyncedJoRecord): SyncedJoRecord => {
+      const fsItem = firestoreApprovalMap.get(
+        `${rec.region}::${rec.joNo.trim().toUpperCase()}`
+      );
+      if (!fsItem) return rec;
+      const alreadyInSheet =
+        isWebAppApproved(rec) && rec.webAppApprovalSynced !== false;
+      return {
+        ...rec,
+        webAppApproval: 'APPROVED',
+        webAppApprovalCol: fsItem.targetColumn || rec.webAppApprovalCol || 'Q',
+        webAppApprovalSynced: alreadyInSheet || Boolean(fsItem.syncedToGoogleSheet),
+      };
+    };
+
+    const northJo = syncedData.northJo.map(mergeRecord);
+    const southJo = syncedData.southJo.map(mergeRecord);
+    return {
+      ...syncedData,
+      northJo,
+      southJo,
+      records: [...northJo, ...southJo],
+    };
+  }, [syncedData, firestoreApprovalMap]);
+
+  // Keep open drilldown modal synced whenever live Firestore or Google Sheet updates
+  useEffect(() => {
+    if (!previewingSyncedJo || !mergedSyncedData) return;
+    const pool =
+      previewingSyncedJo.region === 'NorthJO'
+        ? mergedSyncedData.northJo
+        : mergedSyncedData.southJo;
     const updated = pool.find(
       (r) =>
         r.id === previewingSyncedJo.id ||
@@ -277,27 +376,32 @@ export const PwgDocumentationView: React.FC = () => {
     if (updated) {
       setPreviewingSyncedJo(updated);
     }
-  }, [syncedData, previewingSyncedJo?.id, previewingSyncedJo?.joNo, previewingSyncedJo?.region]);
+  }, [
+    mergedSyncedData,
+    previewingSyncedJo?.id,
+    previewingSyncedJo?.joNo,
+    previewingSyncedJo?.region,
+  ]);
 
   const northSheetLabel =
-    syncedData?.sourceConfig?.matchedNorthSheet ||
-    syncedData?.sourceConfig?.northSheetName ||
+    mergedSyncedData?.sourceConfig?.matchedNorthSheet ||
+    mergedSyncedData?.sourceConfig?.northSheetName ||
     'WebNorth';
   const southSheetLabel =
-    syncedData?.sourceConfig?.matchedSouthSheet ||
-    syncedData?.sourceConfig?.southSheetName ||
+    mergedSyncedData?.sourceConfig?.matchedSouthSheet ||
+    mergedSyncedData?.sourceConfig?.southSheetName ||
     'WebSouth';
   const activeSheetLabel = regionTab === 'NorthJO' ? northSheetLabel : southSheetLabel;
 
   const allSyncedJoRecords = useMemo(() => {
-    if (!syncedData) return [];
-    return [...syncedData.northJo, ...syncedData.southJo];
-  }, [syncedData]);
+    if (!mergedSyncedData) return [];
+    return [...mergedSyncedData.northJo, ...mergedSyncedData.southJo];
+  }, [mergedSyncedData]);
 
   const regionRecords = useMemo(() => {
-    if (!syncedData) return [];
-    return regionTab === 'NorthJO' ? syncedData.northJo : syncedData.southJo;
-  }, [syncedData, regionTab]);
+    if (!mergedSyncedData) return [];
+    return regionTab === 'NorthJO' ? mergedSyncedData.northJo : mergedSyncedData.southJo;
+  }, [mergedSyncedData, regionTab]);
 
   // Distinct filter options for Project, Contractor and Engr. Otan Approval
   const projectOptions = useMemo(() => {
@@ -485,114 +589,41 @@ export const PwgDocumentationView: React.FC = () => {
     setIsRefreshingSheet(true);
     try {
       await loadSyncedSheets(true, true);
-      showToast('Synced latest rows from JO-CONTRACT CREATION Google Sheet.');
+      if (firestoreApprovals.length > 0) {
+        const res = await reconcileJoApprovalsWithServer(
+          firestoreApprovals.map((a) => ({
+            spreadsheetId: a.spreadsheetId,
+            region: a.region,
+            joNo: a.joNo,
+            rowNumber: a.rowNumber,
+            targetColumn: a.targetColumn,
+            approvedByName: a.approvedByName,
+            syncedToGoogleSheet: a.syncedToGoogleSheet,
+          })),
+          getAccessToken()
+        );
+        if (res.sheets) setSyncedData(res.sheets);
+      }
+      showToast('Synced latest rows and live database approvals.');
     } finally {
       setIsRefreshingSheet(false);
     }
   };
 
-  const handleCopyAppsScript = async () => {
-    try {
-      await navigator.clipboard.writeText(APPS_SCRIPT_APPROVAL_CODE);
-      setCopiedScript(true);
-      setTimeout(() => setCopiedScript(false), 2500);
-    } catch {
-      setErrorMessage('Could not copy Apps Script code automatically.');
-    }
-  };
-
-  const handleSaveWebhook = async () => {
-    setIsSavingWebhook(true);
+  const handleConnectAutoDatabase = async () => {
+    setIsConnectingDb(true);
     setErrorMessage(null);
     try {
-      const res = await updateJoApprovalWebhook(webhookInput.trim());
-      if (res.sheets) setSyncedData(res.sheets);
-      setWebhookInput('');
-      setShowLiveSyncSetup(false);
-      if (res.failedCount && res.lastError) {
-        setErrorMessage(`Saved Web App URL, but a pending sync reported: ${res.lastError}`);
-      } else if ((res.syncedCount || 0) > 0) {
-        showToast(
-          `Connected Live Sheet Write and synced ${res.syncedCount} pending approval(s) directly to Google Sheets!`
-        );
-      } else {
-        showToast('Connected Apps Script Web App. Future Approve clicks will update Google Sheets Column Q in real time.');
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to save Google Apps Script Web App URL.');
-    } finally {
-      setIsSavingWebhook(false);
-    }
-  };
-
-  const handleSyncPendingWithOptionalSignIn = async (requireGoogleSignIn = false) => {
-    setIsSyncingPending(true);
-    setErrorMessage(null);
-    setModalError(null);
-    try {
-      let tokenToUse = getAccessToken();
-      if (requireGoogleSignIn || (!tokenToUse && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
-        const signInRes = await googleSignIn(requireGoogleSignIn);
-        if (!signInRes?.accessToken) {
-          const cancelMsg =
-            'Google sign-in was closed before authorization completed. Click "Push to Sheet" again (or open the app in a new tab) to sync Column Q.';
-          if (previewingSyncedJo) {
-            setModalError(cancelMsg);
-          } else {
-            setErrorMessage(cancelMsg);
-          }
-          return;
-        }
-        tokenToUse = signInRes.accessToken;
+      const res = await googleSignIn(false);
+      if (res?.accessToken) {
         setHasGoogleSession(true);
-      }
-
-      const res = await syncPendingJoApprovals(tokenToUse);
-      if (res.sheets) setSyncedData(res.sheets);
-
-      if (res.syncedCount > 0 && !res.failedCount) {
-        setModalError(null);
-        setNeedsSheetConsentRetry(false);
-        showToast(`Synced ${res.syncedCount} approval(s) to Column Q in Google Sheets.`);
-      } else if (res.failedCount > 0 && res.lastError) {
-        const lowerErr = res.lastError.toLowerCase();
-        if (
-          lowerErr.includes('expired') ||
-          lowerErr.includes('invalid') ||
-          lowerErr.includes('insufficient') ||
-          lowerErr.includes('scope') ||
-          lowerErr.includes('401')
-        ) {
-          clearAccessToken();
-          setHasGoogleSession(false);
-        }
-        if (previewingSyncedJo) {
-          setModalError(res.lastError);
-        } else {
-          setErrorMessage(res.lastError);
-        }
-      } else {
-        showToast('All web app approvals are already synced with Google Sheets.');
+        await loadSyncedSheets(true, true, res.accessToken);
+        showToast('Live database & Google Sheet sync connected automatically.');
       }
     } catch (err: any) {
-      const lowerMsg = String(err?.message || '').toLowerCase();
-      if (
-        err?.needsAuth ||
-        err?.needsConsent ||
-        err?.status === 401 ||
-        (err?.status === 403 && lowerMsg.includes('insufficient'))
-      ) {
-        clearAccessToken();
-        setHasGoogleSession(false);
-      }
-      const msg = err?.message || 'Could not sync approvals to Google Sheets.';
-      if (previewingSyncedJo) {
-        setModalError(msg);
-      } else {
-        setErrorMessage(msg);
-      }
+      setErrorMessage(err?.message || 'Google Sign-In could not be completed.');
     } finally {
-      setIsSyncingPending(false);
+      setIsConnectingDb(false);
     }
   };
 
@@ -604,22 +635,18 @@ export const PwgDocumentationView: React.FC = () => {
     isApprovingRef.current = true;
     setIsApproving(true);
     setModalError(null);
-    let signInNote: string | null = null;
     try {
-      // Attempt Google Sign-In whenever no active token or server writer is available so Column Q
-      // writes to Google Sheets in real time; never block approval if popup is closed/unavailable.
-      if (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured)) {
+      // Only launch popup if the user explicitly clicked the consent retry button
+      if (forceConsentPopup) {
         try {
-          const signInRes = await googleSignIn(forceConsentPopup);
+          const signInRes = await googleSignIn(true);
           if (signInRes?.accessToken) {
             token = signInRes.accessToken;
             setHasGoogleSession(true);
-          } else {
-            signInNote =
-              'Google sign-in popup was closed before finishing. Click "Push to Sheet" above to sync Column Q in real time.';
           }
         } catch (signInErr: any) {
-          signInNote = signInErr?.message || 'Google sign-in did not complete.';
+          setModalError(signInErr?.message || 'Google sign-in did not complete.');
+          return;
         }
       }
 
@@ -640,6 +667,27 @@ export const PwgDocumentationView: React.FC = () => {
       const targetCol =
         result.targetColumn || getApprovalTargetCol(previewingSyncedJo);
       const isSyncedToSheet = result.syncedToGoogleSheet !== false;
+      const resolvedRowNumber =
+        result.updatedRecord?.rowNumber || previewingSyncedJo.rowNumber || 1;
+
+      let syncedToLiveDb = false;
+      if (canUseLiveFirestoreSync()) {
+        try {
+          syncedToLiveDb = await saveJoApprovalToFirestore({
+            spreadsheetId: result.sheets?.spreadsheetId || activeSpreadsheetId,
+            region: previewingSyncedJo.region,
+            joNo: previewingSyncedJo.joNo,
+            rowNumber: resolvedRowNumber,
+            targetColumn: targetCol,
+            approvedByName:
+              auth.currentUser?.displayName ||
+              (activeEmail ? activeEmail.split('@')[0] : 'Authorized Approver'),
+            syncedToGoogleSheet: isSyncedToSheet,
+          });
+        } catch (dbErr: any) {
+          console.warn('Firestore live approval write notice:', dbErr);
+        }
+      }
 
       if (result.updatedRecord) {
         setPreviewingSyncedJo(result.updatedRecord);
@@ -658,30 +706,27 @@ export const PwgDocumentationView: React.FC = () => {
 
       setIsConfirmingApprove(false);
       setVerifiedApprovalPassword('');
+      setNeedsSheetConsentRetry(false);
+      setModalError(null);
+
       const recSheetLabel =
         previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
       const approverLabel =
         result.approvedBy ||
         activeEmail ||
         'jmerquiado@gmail.com / jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com';
-      if (isSyncedToSheet) {
-        setNeedsSheetConsentRetry(false);
-        setModalError(null);
+
+      if (isSyncedToSheet && syncedToLiveDb) {
+        showToast(
+          `${previewingSyncedJo.joNo} approved (${approverLabel}) — synced live to database & Column ${targetCol} (${recSheetLabel}).`
+        );
+      } else if (isSyncedToSheet) {
         showToast(
           `${previewingSyncedJo.joNo} approved (${approverLabel}) and reflected in Column ${targetCol} of ${recSheetLabel}.`
         );
       } else {
-        if (result.needsAuth || result.needsConsent) {
-          clearAccessToken();
-          setHasGoogleSession(false);
-          setNeedsSheetConsentRetry(true);
-        }
-        const syncNotice = signInNote || result.sheetSyncError;
-        if (syncNotice) {
-          setModalError(syncNotice);
-        }
         showToast(
-          `${previewingSyncedJo.joNo} approved (${approverLabel})! Click "Push to Sheet" to sync Column ${targetCol} in ${recSheetLabel}.`
+          `${previewingSyncedJo.joNo} approved (${approverLabel}) and synced live to the database!`
         );
       }
     } catch (err: any) {
@@ -696,21 +741,18 @@ export const PwgDocumentationView: React.FC = () => {
     if (!previewingSyncedJo) return;
     let token = getAccessToken();
     const currentEmail = getCurrentUserEmail();
-    const isPendingLocalOnly = previewingSyncedJo.webAppApprovalSynced === false;
+    const isDbOnlyPending = previewingSyncedJo.webAppApprovalSynced !== true;
 
     isApprovingRef.current = true;
     setIsRemovingApproval(true);
     setModalError(null);
     try {
-      if (
-        !isPendingLocalOnly &&
-        (forceConsentPopup || (!token && !syncedData?.sourceConfig?.sheetWriteConfigured))
-      ) {
-        const signInRes = await googleSignIn(forceConsentPopup);
+      if (forceConsentPopup) {
+        const signInRes = await googleSignIn(true);
         if (!signInRes?.accessToken) {
           setNeedsSheetConsentRetry(true);
           setModalError(
-            'Google sign-in popup was closed before completing authorization. Click "Authorize & Remove Approval" and finish signing in, open the app in a new tab, or connect Apps Script Web App.'
+            'Google sign-in popup was closed before completing authorization. Click "Authorize & Remove Approval" again and finish signing in.'
           );
           return;
         }
@@ -723,8 +765,21 @@ export const PwgDocumentationView: React.FC = () => {
         previewingSyncedJo.joNo,
         previewingSyncedJo.rowNumber,
         token,
-        currentEmail
+        currentEmail,
+        isDbOnlyPending
       );
+
+      if (canUseLiveFirestoreSync()) {
+        try {
+          await removeJoApprovalFromFirestore(
+            result.sheets?.spreadsheetId || activeSpreadsheetId,
+            previewingSyncedJo.region,
+            previewingSyncedJo.joNo
+          );
+        } catch (dbErr) {
+          console.warn('Firestore live unapprove notice:', dbErr);
+        }
+      }
 
       if (result.sheets) {
         setSyncedData(result.sheets);
@@ -753,7 +808,7 @@ export const PwgDocumentationView: React.FC = () => {
       const recSheetLabel =
         previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
       showToast(
-        `Removed approval for ${previewingSyncedJo.joNo} in Column ${targetCol} of ${recSheetLabel}.`
+        `Removed approval for ${previewingSyncedJo.joNo} (${recSheetLabel}).`
       );
     } catch (err: any) {
       const lowerMsg = String(err?.message || '').toLowerCase();
@@ -778,7 +833,7 @@ export const PwgDocumentationView: React.FC = () => {
             'Google authorization is required to clear Column Q. Click "Authorize & Remove Approval" below as jmerquiado@gmail.com, jmerquiado.apec@gmail.com, or joshsombrero.apec@gmail.com.'
         );
       } else {
-        setModalError(err?.message || 'Failed to remove Job Order approval in Google Sheets.');
+        setModalError(err?.message || 'Failed to remove Job Order approval.');
       }
     } finally {
       isApprovingRef.current = false;
@@ -1168,9 +1223,7 @@ export const PwgDocumentationView: React.FC = () => {
               <div
                 className={`px-3.5 py-2.5 rounded-lg bg-white border ${
                   isWebAppApproved(rec)
-                    ? rec.webAppApprovalSynced === false
-                      ? 'border-amber-300 bg-amber-50/40'
-                      : 'border-emerald-300 bg-emerald-50/40'
+                    ? 'border-emerald-300 bg-emerald-50/40'
                     : 'border-slate-200'
                 }`}
               >
@@ -1180,16 +1233,14 @@ export const PwgDocumentationView: React.FC = () => {
                 <span
                   className={`text-xs ${
                     isWebAppApproved(rec)
-                      ? rec.webAppApprovalSynced === false
-                        ? 'text-amber-700 font-bold'
-                        : 'text-emerald-700 font-bold'
+                      ? 'text-emerald-700 font-bold'
                       : 'text-slate-400 font-medium'
                   }`}
                 >
                   {isWebAppApproved(rec)
-                    ? rec.webAppApprovalSynced === false
-                      ? `${rec.webAppApproval} (Pending Sheet Sync)`
-                      : rec.webAppApproval
+                    ? rec.webAppApprovalSynced
+                      ? rec.webAppApproval
+                      : `${rec.webAppApproval} (Live DB)`
                     : 'Pending'}
                 </span>
               </div>
@@ -1223,8 +1274,8 @@ export const PwgDocumentationView: React.FC = () => {
           JO Creation
         </h2>
         <p className="text-xs text-slate-300 mt-1">
-          Automatically synced with <strong>{northSheetLabel}</strong> ({syncedData?.northJo.length ?? 0}) and{' '}
-          <strong>{southSheetLabel}</strong> ({syncedData?.southJo.length ?? 0}) from the JO-CONTRACT CREATION Google Sheet.
+          Automatically synced with <strong>{northSheetLabel}</strong> ({mergedSyncedData?.northJo.length ?? 0}) and{' '}
+          <strong>{southSheetLabel}</strong> ({mergedSyncedData?.southJo.length ?? 0}) from the JO-CONTRACT CREATION Google Sheet.
         </p>
       </div>
 
@@ -1332,7 +1383,7 @@ export const PwgDocumentationView: React.FC = () => {
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              {northSheetLabel} ({syncedData?.northJo.length ?? 0})
+              {northSheetLabel} ({mergedSyncedData?.northJo.length ?? 0})
             </button>
             <button
               type="button"
@@ -1347,49 +1398,36 @@ export const PwgDocumentationView: React.FC = () => {
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              {southSheetLabel} ({syncedData?.southJo.length ?? 0})
+              {southSheetLabel} ({mergedSyncedData?.southJo.length ?? 0})
             </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {(syncedData?.sourceConfig?.pendingSheetSyncCount || 0) > 0 && (
+            {isLiveDbConnected ? (
+              <span
+                title={`Live database connected (${firebaseUser?.email || 'authorized approver'})`}
+                className="flex items-center gap-1.5 py-2 px-3 rounded-xl border bg-emerald-950/60 text-emerald-300 border-emerald-500/40 text-xs font-semibold whitespace-nowrap"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>Live Database Connected</span>
+              </span>
+            ) : (
               <button
                 type="button"
-                disabled={isSyncingPending}
-                onClick={() => handleSyncPendingWithOptionalSignIn(false)}
-                className="flex items-center gap-1.5 py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                disabled={isConnectingDb}
+                onClick={handleConnectAutoDatabase}
+                className="flex items-center gap-1.5 py-2 px-3 rounded-xl border bg-[#0F172A] hover:bg-slate-800 text-sky-300 border-sky-400/40 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingPending ? 'animate-spin' : ''}`} />
-                <span>
-                  {isSyncingPending
-                    ? 'Syncing...'
-                    : `Push ${syncedData?.sourceConfig?.pendingSheetSyncCount} to Sheet`}
-                </span>
+                <Database className="w-3.5 h-3.5" />
+                <span>{isConnectingDb ? 'Connecting...' : 'Sign In for Live DB Sync'}</span>
               </button>
             )}
 
             <button
               type="button"
-              onClick={() => setShowLiveSyncSetup((v) => !v)}
-              className={`flex items-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                syncedData?.sourceConfig?.sheetWriteConfigured || hasGoogleSession
-                  ? 'bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 border-emerald-500/40'
-                  : 'bg-[#0F172A] hover:bg-slate-800 text-amber-300 border-amber-400/40'
-              }`}
-            >
-              <Link2 className="w-3.5 h-3.5" />
-              <span>
-                {syncedData?.sourceConfig?.sheetWriteConfigured || hasGoogleSession
-                  ? 'Live Sheet Sync: On'
-                  : 'Connect Live Sheet Write'}
-              </span>
-            </button>
-
-            <button
-              type="button"
               disabled={isRefreshingSheet}
               onClick={handleManualSheetRefresh}
-              title="Sync latest changes from Google Sheet"
+              title="Sync latest changes from Google Sheet and live database"
               className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-slate-200 border border-[#CBD5E1]/30 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <RotateCw className={`w-3.5 h-3.5 ${isRefreshingSheet ? 'animate-spin text-[#38bdf8]' : ''}`} />
@@ -1421,125 +1459,6 @@ export const PwgDocumentationView: React.FC = () => {
             </button>
           </div>
         </div>
-
-        {/* Optional Real-Time Google Sheet Write Setup Drawer */}
-        {showLiveSyncSetup && (
-          <div className="p-4 rounded-xl bg-[#0F172A] border border-[#CBD5E1]/25 text-slate-200 space-y-3 text-xs">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <p className="font-bold text-white">
-                  Real-Time Column Q Write Setup (JO-CONTRACT CREATION)
-                </p>
-                <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
-                  Google Sheets requires authorization to edit cells. Connect once via{' '}
-                  <strong>Apps Script Web App</strong> (no email login needed for approvers) or{' '}
-                  <strong>Sign in with Google</strong> as an authorized approver.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowLiveSyncSetup(false)}
-                className="text-slate-400 hover:text-white p-1 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {syncedData?.sourceConfig?.sheetWriteWarning && (
-              <div className="px-3 py-2 rounded-lg bg-amber-950/60 border border-amber-500/40 text-amber-200 text-[11px] leading-relaxed">
-                {syncedData.sourceConfig.sheetWriteWarning}
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              {/* Option A: Zero-Login Apps Script Web App */}
-              <div className="p-3 rounded-lg bg-[#1E293B] border border-slate-700 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-emerald-300">
-                    Option 1: Passwordless Apps Script Web App
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCopyAppsScript}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-semibold text-white cursor-pointer"
-                  >
-                    {copiedScript ? (
-                      <>
-                        <Check className="w-3 h-3 text-emerald-400" />
-                        <span>Copied Code</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3 text-[#38bdf8]" />
-                        <span>Copy Apps Script</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  In <strong>JO-CONTRACT CREATION</strong>, open{' '}
-                  <em>Extensions → Apps Script</em>, paste the copied code, click{' '}
-                  <em>Deploy → New deployment → Web app</em> (Execute as: <strong>Me</strong>,
-                  Who has access: <strong>Anyone</strong>), and paste the Web App URL below:
-                </p>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="url"
-                    value={webhookInput}
-                    onChange={(e) => setWebhookInput(e.target.value)}
-                    placeholder="https://script.google.com/macros/s/.../exec"
-                    className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#0F172A] border border-slate-600 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#38bdf8]"
-                  />
-                  <button
-                    type="button"
-                    disabled={isSavingWebhook || !webhookInput.trim()}
-                    onClick={handleSaveWebhook}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                  >
-                    {isSavingWebhook ? 'Connecting...' : 'Save & Connect'}
-                  </button>
-                </div>
-              </div>
-
-              {/* Option B: Instant Google OAuth session */}
-              <div className="p-3 rounded-lg bg-[#1E293B] border border-slate-700 flex flex-col justify-between gap-2.5">
-                <div className="space-y-1">
-                  <span className="font-bold text-[#38bdf8] block">
-                    Option 2: Authorize via Google Sign-In
-                  </span>
-                  <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Sign in once with{' '}
-                    <span className="font-mono text-slate-200">jmerquiado@gmail.com</span>,{' '}
-                    <span className="font-mono text-slate-200">jmerquiado.apec@gmail.com</span>, or{' '}
-                    <span className="font-mono text-slate-200">joshsombrero.apec@gmail.com</span>{' '}
-                    to write directly to Column Q via the Google Sheets API.
-                  </p>
-                </div>
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-slate-400">
-                    Pending sync:{' '}
-                    <strong className="font-mono text-white">
-                      {syncedData?.sourceConfig?.pendingSheetSyncCount ?? 0}
-                    </strong>
-                  </span>
-                  <button
-                    type="button"
-                    disabled={isSyncingPending}
-                    onClick={() => handleSyncPendingWithOptionalSignIn(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    <span>
-                      {hasGoogleSession
-                        ? 'Sync Pending Approvals Now'
-                        : 'Sign In & Sync Google Sheet'}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* Filter Controls Row: Project, Contractor & Engr. Otan Approval */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
@@ -1705,17 +1624,11 @@ export const PwgDocumentationView: React.FC = () => {
                       <span
                         className={
                           isWebAppApproved(rec)
-                            ? rec.webAppApprovalSynced === false
-                              ? 'text-amber-700 font-bold'
-                              : 'text-emerald-700 font-bold'
+                            ? 'text-emerald-700 font-bold'
                             : 'text-slate-400 font-medium'
                         }
                       >
-                        {isWebAppApproved(rec)
-                          ? rec.webAppApprovalSynced === false
-                            ? `${rec.webAppApproval} (Pending Sheet)`
-                            : rec.webAppApproval
-                          : '—'}
+                        {isWebAppApproved(rec) ? rec.webAppApproval : '—'}
                       </span>
                     </td>
                     <td className="py-2.5 px-4 text-right whitespace-nowrap">
@@ -1761,37 +1674,20 @@ export const PwgDocumentationView: React.FC = () => {
               <div className="flex items-center gap-2">
                 {isWebAppApproved(previewingSyncedJo) ? (
                   <div className="flex items-center gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border ${
-                        previewingSyncedJo.webAppApprovalSynced === false
-                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                          : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
-                      }`}
-                    >
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border bg-emerald-500/20 border-emerald-400/40 text-emerald-200">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>
-                        {previewingSyncedJo.webAppApprovalSynced === false
-                          ? `Approved (Pending Sheet Sync) · Col ${getApprovalTargetCol(previewingSyncedJo)}`
-                          : `Approved · Col ${getApprovalTargetCol(previewingSyncedJo)}`}
+                        {previewingSyncedJo.webAppApprovalSynced
+                          ? `Approved · Col ${getApprovalTargetCol(previewingSyncedJo)}`
+                          : 'Approved · Live DB'}
                       </span>
                     </span>
-                    {previewingSyncedJo.webAppApprovalSynced === false && (
-                      <button
-                        type="button"
-                        disabled={isSyncingPending}
-                        onClick={() => handleSyncPendingWithOptionalSignIn(needsSheetConsentRetry)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingPending ? 'animate-spin' : ''}`} />
-                        <span>Push to Sheet</span>
-                      </button>
-                    )}
                     <button
                       type="button"
                       disabled={isRemovingApproval}
                       onClick={handleStartRemoveApproveFlow}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-                      title="Clear APPROVED from Column Q in Google Sheets"
+                      title="Remove approval from live database and Google Sheets"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       <span>Remove Approval</span>
@@ -1951,14 +1847,6 @@ export const PwgDocumentationView: React.FC = () => {
                   </div>
                 </div>
 
-                {syncedData?.sourceConfig?.sheetWriteWarning &&
-                  !syncedData?.sourceConfig?.sheetWriteConfigured &&
-                  !hasGoogleSession && (
-                    <div className="px-3 py-2 rounded-lg bg-amber-100/80 border border-amber-300 text-amber-900 text-[11px] leading-relaxed">
-                      {syncedData.sourceConfig.sheetWriteWarning}
-                    </div>
-                  )}
-
                 {modalError && (
                   <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-semibold flex items-center gap-2">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" />
@@ -1967,39 +1855,15 @@ export const PwgDocumentationView: React.FC = () => {
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
-                  {syncedData?.sourceConfig?.sheetWriteConfigured ? (
-                    <span className="text-[11px] font-semibold text-emerald-700">
-                      Real-time Google Sheet Column {getApprovalTargetCol(previewingSyncedJo)} sync is active
-                    </span>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[11px] font-medium text-slate-600">
-                        {hasGoogleSession
-                          ? `Google session active — writes Column ${getApprovalTargetCol(previewingSyncedJo)} live`
-                          : `Approvers proceed immediately (writes Column ${getApprovalTargetCol(previewingSyncedJo)} when Sheet write is connected)`}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowLiveSyncSetup(true);
-                          closeDrilldown();
-                        }}
-                        className="text-[11px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
-                      >
-                        Setup Apps Script Web App
-                      </button>
-                      {(needsSheetConsentRetry || modalError) && typeof window !== 'undefined' && (
-                        <a
-                          href={window.location.href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[11px] font-semibold text-slate-700 hover:text-slate-900 underline"
-                        >
-                          Open in New Tab
-                        </a>
-                      )}
-                    </div>
-                  )}
+                  <span className="text-[11px] font-semibold text-emerald-700">
+                    {isLiveDbConnected
+                      ? hasGoogleSession || mergedSyncedData?.sourceConfig?.sheetWriteConfigured
+                        ? `Live Database & Column ${getApprovalTargetCol(previewingSyncedJo)} sync active`
+                        : 'Syncs APPROVED live to database automatically'
+                      : hasGoogleSession
+                        ? `Google session active — writes Column ${getApprovalTargetCol(previewingSyncedJo)} live`
+                        : 'Approvers proceed immediately'}
+                  </span>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -2016,39 +1880,21 @@ export const PwgDocumentationView: React.FC = () => {
                       Cancel
                     </button>
 
-                    {needsSheetConsentRetry ? (
-                      <button
-                        type="button"
-                        disabled={isApproving}
-                        onClick={() => handleConfirmApprove(true)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
-                      >
-                        {isApproving ? (
-                          <RotateCw className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <ShieldCheck className="w-3.5 h-3.5" />
-                        )}
-                        <span>
-                          {isApproving ? 'Authorizing...' : 'Authorize & Approve to Sheet'}
-                        </span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={isApproving}
-                        onClick={() => handleConfirmApprove(false)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
-                      >
-                        {isApproving ? (
-                          <RotateCw className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                        )}
-                        <span>
-                          {isApproving ? 'Writing to Sheet...' : 'Confirm & Approve to Sheet'}
-                        </span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={isApproving}
+                      onClick={() => handleConfirmApprove(false)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                    >
+                      {isApproving ? (
+                        <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isApproving ? 'Syncing Approval...' : 'Confirm & Approve'}
+                      </span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -2090,7 +1936,11 @@ export const PwgDocumentationView: React.FC = () => {
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
-                  {syncedData?.sourceConfig?.sheetWriteConfigured ? (
+                  {previewingSyncedJo.webAppApprovalSynced !== true ? (
+                    <span className="text-[11px] font-medium text-slate-600">
+                      Removes approval live from the database
+                    </span>
+                  ) : mergedSyncedData?.sourceConfig?.sheetWriteConfigured ? (
                     <span className="text-[11px] font-semibold text-emerald-700">
                       Real-time Google Sheet Column {getApprovalTargetCol(previewingSyncedJo)} sync is active
                     </span>

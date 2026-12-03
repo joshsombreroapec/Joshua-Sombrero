@@ -1,0 +1,151 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAuthorizedApprover() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'joshsombrero.apec@gmail.com' ||
+        request.auth.token.email == 'jmerquiado@gmail.com' ||
+        request.auth.token.email == 'jmerquiado.apec@gmail.com'
+      );
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'joshsombrero.apec@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidJoApproval(data) {
+      return data.keys().hasAll([
+          'spreadsheetId',
+          'region',
+          'joNo',
+          'rowNumber',
+          'targetColumn',
+          'status',
+          'approvedByUid',
+          'approvedByName',
+          'syncedToGoogleSheet',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'spreadsheetId',
+          'region',
+          'joNo',
+          'rowNumber',
+          'targetColumn',
+          'status',
+          'approvedByUid',
+          'approvedByName',
+          'syncedToGoogleSheet',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.spreadsheetId is string &&
+        data.spreadsheetId.size() >= 10 &&
+        data.spreadsheetId.size() <= 120 &&
+        data.spreadsheetId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.region is string &&
+        data.region.size() <= 16 &&
+        (data.region == 'NorthJO' || data.region == 'SouthJO') &&
+        data.joNo is string &&
+        data.joNo.size() >= 2 &&
+        data.joNo.size() <= 100 &&
+        data.joNo.matches('^[a-zA-Z0-9_\\-./ ]+$') &&
+        data.rowNumber is int &&
+        data.rowNumber >= 1 &&
+        data.rowNumber <= 100000 &&
+        data.targetColumn is string &&
+        data.targetColumn.size() >= 1 &&
+        data.targetColumn.size() <= 5 &&
+        data.targetColumn.matches('^[A-Z]+$') &&
+        data.status is string &&
+        data.status.size() <= 16 &&
+        data.status == 'APPROVED' &&
+        data.approvedByUid is string &&
+        data.approvedByUid.size() >= 1 &&
+        data.approvedByUid.size() <= 128 &&
+        data.approvedByName is string &&
+        data.approvedByName.size() >= 1 &&
+        data.approvedByName.size() <= 120 &&
+        data.syncedToGoogleSheet is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /jo_approvals/{approvalId} {
+      allow get: if isAuthorizedApprover() && isValidId(approvalId);
+      allow list: if isAuthorizedApprover() &&
+        existing().status == 'APPROVED' &&
+        existing().spreadsheetId is string &&
+        existing().spreadsheetId.size() >= 10;
+
+      allow create: if isAuthorizedApprover() &&
+        isValidId(approvalId) &&
+        isValidJoApproval(incoming()) &&
+        incoming().approvedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAuthorizedApprover() &&
+        isValidId(approvalId) &&
+        isValidJoApproval(incoming()) &&
+        incoming().spreadsheetId == existing().spreadsheetId &&
+        incoming().region == existing().region &&
+        incoming().joNo == existing().joNo &&
+        incoming().approvedByUid == existing().approvedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'syncedToGoogleSheet',
+            'targetColumn',
+            'rowNumber',
+            'approvedByName',
+            'updatedAt'
+          ]) ||
+          isAdmin()
+        );
+
+      allow delete: if isAuthorizedApprover() && isValidId(approvalId);
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+
+    match /test/{docId} {
+      allow get: if isSignedIn() && docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+  }
+}

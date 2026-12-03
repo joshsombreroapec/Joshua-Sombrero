@@ -1,0 +1,126 @@
+{
+  "entities": {
+    "JoApproval": {
+      "title": "JO Web App Approval",
+      "description": "Persisted live approval state for a Job Order in JO-CONTRACT CREATION (WebNorth / WebSouth Column Q).",
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "Target Google Spreadsheet ID.",
+          "minLength": 10,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "region": {
+          "type": "string",
+          "description": "Sheet region tab mapping.",
+          "enum": ["NorthJO", "SouthJO"],
+          "maxLength": 16
+        },
+        "joNo": {
+          "type": "string",
+          "description": "Job Order number.",
+          "minLength": 2,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-./ ]+$"
+        },
+        "rowNumber": {
+          "type": "integer",
+          "description": "1-based row number in the target sheet tab."
+        },
+        "targetColumn": {
+          "type": "string",
+          "description": "Target column letter in Google Sheets (e.g. Q).",
+          "minLength": 1,
+          "maxLength": 5,
+          "pattern": "^[A-Z]+$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Approval status written for the JO.",
+          "enum": ["APPROVED"],
+          "maxLength": 16
+        },
+        "approvedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the authorized approver.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "approvedByName": {
+          "type": "string",
+          "description": "Display name or label of the approver.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "syncedToGoogleSheet": {
+          "type": "boolean",
+          "description": "Whether Column Q in Google Sheets has been written."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "region",
+        "joNo",
+        "rowNumber",
+        "targetColumn",
+        "status",
+        "approvedByUid",
+        "approvedByName",
+        "syncedToGoogleSheet",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "Admin User",
+      "description": "Privileged administrator marker document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["createdAt"]
+    },
+    "ConnectionCheck": {
+      "title": "Connection Check",
+      "description": "Read-only health probe document for startup Firestore connectivity check.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "Probe flag."
+        }
+      },
+      "required": ["ok"]
+    }
+  },
+  "firestore": {
+    "/jo_approvals/{approvalId}": {
+      "schema": { "$ref": "#/entities/JoApproval" },
+      "description": "Live Job Order approvals synced in real time across authorized approvers and sheets."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Server/admin-managed admin role records keyed by Firebase Auth UID."
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "#/entities/ConnectionCheck" },
+      "description": "Startup connection probe path (/test/connection)."
+    }
+  }
+}

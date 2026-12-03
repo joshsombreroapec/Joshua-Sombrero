@@ -4199,6 +4199,145 @@ app.use((req, res, next) => {
     }
   });
 
+  function mergeExternalJoApprovals(
+    spreadsheetId: string,
+    incomingApprovals: any[]
+  ): void {
+    if (!Array.isArray(incomingApprovals) || incomingApprovals.length === 0) return;
+    const approvals = loadJoApprovals();
+    let changed = false;
+
+    for (const item of incomingApprovals) {
+      if (!item || typeof item !== 'object') continue;
+      const itemRegion: JoSheetRegion | null =
+        item.region === 'SouthJO'
+          ? 'SouthJO'
+          : item.region === 'NorthJO'
+            ? 'NorthJO'
+            : null;
+      const joNo = String(item.joNo || '').trim();
+      const itemSheetId = String(item.spreadsheetId || spreadsheetId).trim();
+      if (!itemRegion || !joNo || itemSheetId !== spreadsheetId) continue;
+
+      const key = makeJoApprovalKey(spreadsheetId, itemRegion, joNo);
+      const existing = approvals[key];
+      const alreadySynced =
+        Boolean(existing?.syncedToGoogleSheet) || Boolean(item.syncedToGoogleSheet);
+
+      if (!existing) {
+        approvals[key] = {
+          spreadsheetId,
+          region: itemRegion,
+          joNo,
+          rowNumber: Number(item.rowNumber) || 0,
+          targetColumn: String(item.targetColumn || 'Q').trim() || 'Q',
+          status: 'APPROVED',
+          approvedBy: String(item.approvedByName || item.approvedBy || 'Authorized Approver').trim(),
+          approvedAt: String(item.approvedAt || new Date().toISOString()),
+          syncedToGoogleSheet: alreadySynced,
+        };
+        changed = true;
+      } else if (alreadySynced && !existing.syncedToGoogleSheet) {
+        approvals[key] = {
+          ...existing,
+          syncedToGoogleSheet: true,
+        };
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      writeJoApprovalsMap(approvals);
+    }
+  }
+
+  // API Route: Reconcile live Firestore approvals with server cache and Google Sheets Column Q (no popup required)
+  app.post('/api/jo/sheets/reconcile', async (req: Request, res: Response) => {
+    try {
+      const token = getAuthToken(req);
+      const activeCfg = loadJoSourceConfig();
+      const activeSpreadsheetId = activeCfg.spreadsheetId;
+      const incomingApprovals = Array.isArray(req.body?.approvals)
+        ? req.body.approvals
+        : [];
+
+      mergeExternalJoApprovals(activeSpreadsheetId, incomingApprovals);
+
+      const currentSheets = await ensureJoSheetsCache(token, false);
+      const northSheetName =
+        currentSheets.sourceConfig.matchedNorthSheet || activeCfg.northSheetName;
+      const southSheetName =
+        currentSheets.sourceConfig.matchedSouthSheet || activeCfg.southSheetName;
+
+      const hasSheetWriter =
+        Boolean(token) ||
+        Boolean(getActiveApprovalWebhookUrl()) ||
+        Boolean(
+          String(process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '').trim() &&
+            !String(process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '')
+              .trim()
+              .startsWith('MY_')
+        );
+
+      let flushRes = { syncedCount: 0, failedCount: 0, lastError: null as string | null };
+      if (hasSheetWriter) {
+        flushRes = await flushPendingJoApprovals(
+          activeSpreadsheetId,
+          northSheetName,
+          southSheetName,
+          token
+        );
+      }
+
+      const refreshed =
+        flushRes.syncedCount > 0 && token
+          ? await ensureJoSheetsCache(token, true)
+          : await ensureJoSheetsCache(token, false);
+
+      const finalApprovals = loadJoApprovals();
+      const syncedItems = Object.values(finalApprovals)
+        .filter(
+          (entry) =>
+            entry &&
+            entry.spreadsheetId === activeSpreadsheetId &&
+            entry.syncedToGoogleSheet
+        )
+        .map((entry) => ({
+          region: entry.region,
+          joNo: entry.joNo,
+          rowNumber: entry.rowNumber,
+          targetColumn: entry.targetColumn || 'Q',
+        }));
+
+      const records = [...refreshed.northJo, ...refreshed.southJo];
+      const summary = computeJoSheetsSummary(refreshed.northJo, refreshed.southJo);
+
+      res.json({
+        success: true,
+        syncedCount: flushRes.syncedCount,
+        failedCount: flushRes.failedCount,
+        syncedItems,
+        lastError: flushRes.lastError,
+        sheets: {
+          success: true,
+          spreadsheetId: refreshed.spreadsheetId,
+          northJo: refreshed.northJo,
+          southJo: refreshed.southJo,
+          records,
+          summary,
+          sourceConfig: refreshed.sourceConfig,
+          lastSynced: new Date(refreshed.lastFetched).toISOString(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Reconcile JO approvals error:', err);
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to reconcile Job Order approvals',
+      });
+    }
+  });
+
   // API Route: Push any pending locally-saved approvals to Google Sheets Column Q
   app.post('/api/jo/sheets/sync-pending', async (req: Request, res: Response) => {
     try {
@@ -4232,6 +4371,9 @@ app.use((req, res, next) => {
       }
 
       const activeCfg = loadJoSourceConfig();
+      if (Array.isArray(req.body?.approvals)) {
+        mergeExternalJoApprovals(activeCfg.spreadsheetId, req.body.approvals);
+      }
       const currentSheets = await ensureJoSheetsCache(token, false);
       const northSheetName =
         currentSheets.sourceConfig.matchedNorthSheet || activeCfg.northSheetName;
@@ -4538,7 +4680,8 @@ app.use((req, res, next) => {
       const existingSaved =
         loadJoApprovals()[makeJoApprovalKey(activeSpreadsheetId, region, joNo)];
       const isLocalPendingOnly = Boolean(
-        (existingSaved && !existingSaved.syncedToGoogleSheet) ||
+        body.dbOnlyPending ||
+          (existingSaved && !existingSaved.syncedToGoogleSheet) ||
           (matchedCachedRecord && matchedCachedRecord.webAppApprovalSynced === false)
       );
 
@@ -4561,7 +4704,7 @@ app.use((req, res, next) => {
       targetColLetter = clearRes.targetColumn || targetColLetter;
       targetRowNumber = clearRes.targetRowNumber || targetRowNumber;
 
-      if (!matchedCachedRecord && !clearRes.synced && !existingSaved) {
+      if (!matchedCachedRecord && !clearRes.synced && !existingSaved && !body.dbOnlyPending) {
         return res.status(404).json({
           success: false,
           error: `Could not find Job Order "${joNo}" in ${sheetName}.`,
