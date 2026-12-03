@@ -30,6 +30,7 @@ import {
   auth,
   clearAccessToken,
   getAccessToken,
+  getAuthorizedAppUrl,
   getCurrentUserEmail,
   googleSignIn,
   subscribeAccessToken,
@@ -120,6 +121,7 @@ export const PwgDocumentationView: React.FC = () => {
 
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [unauthorizedAppUrl, setUnauthorizedAppUrl] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Automatic live Firebase database & Sheet sync state
@@ -613,6 +615,7 @@ export const PwgDocumentationView: React.FC = () => {
   const handleConnectAutoDatabase = async () => {
     setIsConnectingDb(true);
     setErrorMessage(null);
+    setUnauthorizedAppUrl(null);
     try {
       const res = await googleSignIn(false);
       if (res?.accessToken) {
@@ -622,6 +625,11 @@ export const PwgDocumentationView: React.FC = () => {
       }
     } catch (err: any) {
       setErrorMessage(err?.message || 'Google Sign-In could not be completed.');
+      setUnauthorizedAppUrl(
+        typeof err?.authorizedAppUrl === 'string' && err.authorizedAppUrl
+          ? err.authorizedAppUrl
+          : null
+      );
     } finally {
       setIsConnectingDb(false);
     }
@@ -1298,14 +1306,27 @@ export const PwgDocumentationView: React.FC = () => {
 
       {errorMessage && (
         <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-semibold flex items-center justify-between gap-2">
-          <span className="flex items-center gap-2">
+          <span className="flex flex-wrap items-center gap-2">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
             <span>{errorMessage}</span>
+            {unauthorizedAppUrl && (
+              <a
+                href={unauthorizedAppUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline text-blue-700 hover:text-blue-900 font-bold"
+              >
+                Open Authorized App in New Tab
+              </a>
+            )}
           </span>
           <button
             type="button"
-            onClick={() => setErrorMessage(null)}
-            className="text-rose-700 hover:text-rose-950 cursor-pointer"
+            onClick={() => {
+              setErrorMessage(null);
+              setUnauthorizedAppUrl(null);
+            }}
+            className="text-rose-700 hover:text-rose-950 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -1953,7 +1974,7 @@ export const PwgDocumentationView: React.FC = () => {
                       </span>
                       {(needsSheetConsentRetry || modalError) && typeof window !== 'undefined' && (
                         <a
-                          href={window.location.href}
+                          href={getAuthorizedAppUrl() || window.location.href}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-[11px] font-semibold text-slate-700 hover:text-slate-900 underline"

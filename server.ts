@@ -3994,7 +3994,7 @@ app.use((req, res, next) => {
       if (res.error) {
         if (res.status === 403 && !res.needsConsent) {
           errors.push(
-            `Google OAuth: Account "${params.approvedBy}" needs Editor access on the JO-CONTRACT CREATION Google Sheet (${res.error}). Share the sheet as Editor with ${params.approvedBy} or connect the Apps Script Web App.`
+            `Google OAuth: Account "${params.approvedBy}" needs Editor access on the JO-CONTRACT CREATION Google Sheet (${res.error}). Share the sheet as Editor with ${params.approvedBy}.`
           );
         } else {
           errors.push(`Google OAuth: ${res.error}`);
@@ -4067,7 +4067,7 @@ app.use((req, res, next) => {
     const fallbackError =
       errors.length > 0
         ? errors.join(' | ')
-        : 'Sign in with Google (jmerquiado@gmail.com, jmerquiado.apec@gmail.com, or joshsombrero.apec@gmail.com with Editor permission) or connect the Apps Script Web App to update Column Q.';
+        : 'Sign in with Google (jmerquiado@gmail.com, jmerquiado.apec@gmail.com, or joshsombrero.apec@gmail.com with Editor permission) to update Column Q.';
 
     return {
       synced: false,
