@@ -30,6 +30,7 @@ service cloud.firestore {
     function isAuthorizedApprover() {
       return isVerifiedUser() && (
         request.auth.token.email == 'joshsombrero.apec@gmail.com' ||
+        request.auth.token.email == 'jsombrero19@gmail.com' ||
         request.auth.token.email == 'jmerquiado@gmail.com' ||
         request.auth.token.email == 'jmerquiado.apec@gmail.com'
       );
@@ -38,6 +39,7 @@ service cloud.firestore {
     function isAdmin() {
       return isVerifiedUser() && (
         request.auth.token.email == 'joshsombrero.apec@gmail.com' ||
+        request.auth.token.email == 'jsombrero19@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }

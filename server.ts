@@ -2027,6 +2027,7 @@ app.use((req, res, next) => {
     'jmerquiado@gmail.com',
     'jmerquiado.apec@gmail.com',
     'joshsombrero.apec@gmail.com',
+    'jsombrero19@gmail.com',
   ];
 
   function getAuthorizedApprovers(): Set<string> {
@@ -4067,7 +4068,7 @@ app.use((req, res, next) => {
     const fallbackError =
       errors.length > 0
         ? errors.join(' | ')
-        : 'Sign in with Google (jmerquiado@gmail.com, jmerquiado.apec@gmail.com, or joshsombrero.apec@gmail.com with Editor permission) to update Column Q.';
+        : 'Sign in with Google (jmerquiado@gmail.com, jmerquiado.apec@gmail.com, joshsombrero.apec@gmail.com, or jsombrero19@gmail.com with Editor permission) to update Column Q.';
 
     return {
       synced: false,

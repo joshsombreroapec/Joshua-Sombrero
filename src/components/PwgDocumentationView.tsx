@@ -722,7 +722,7 @@ export const PwgDocumentationView: React.FC = () => {
       const approverLabel =
         result.approvedBy ||
         activeEmail ||
-        'jmerquiado@gmail.com / jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com';
+        'jmerquiado@gmail.com / jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com / jsombrero19@gmail.com';
 
       if (isSyncedToSheet && syncedToLiveDb) {
         showToast(
@@ -838,7 +838,7 @@ export const PwgDocumentationView: React.FC = () => {
         setNeedsSheetConsentRetry(true);
         setModalError(
           err?.message ||
-            'Google authorization is required to clear Column Q. Click "Authorize & Remove Approval" below as jmerquiado@gmail.com, jmerquiado.apec@gmail.com, or joshsombrero.apec@gmail.com.'
+            'Google authorization is required to clear Column Q. Click "Authorize & Remove Approval" below as jmerquiado@gmail.com, jmerquiado.apec@gmail.com, joshsombrero.apec@gmail.com, or jsombrero19@gmail.com.'
         );
       } else {
         setModalError(err?.message || 'Failed to remove Job Order approval.');
@@ -1862,8 +1862,9 @@ export const PwgDocumentationView: React.FC = () => {
                       Authorized Approvers:{' '}
                       <strong className="font-mono text-slate-800">jmerquiado@gmail.com</strong>,{' '}
                       <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>,{' '}
+                      <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>,{' '}
                       &amp;{' '}
-                      <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>
+                      <strong className="font-mono text-slate-800">jsombrero19@gmail.com</strong>
                     </p>
                   </div>
                 </div>
@@ -1943,8 +1944,9 @@ export const PwgDocumentationView: React.FC = () => {
                       Authorized Approvers:{' '}
                       <strong className="font-mono text-slate-800">jmerquiado@gmail.com</strong>,{' '}
                       <strong className="font-mono text-slate-800">jmerquiado.apec@gmail.com</strong>,{' '}
+                      <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>,{' '}
                       &amp;{' '}
-                      <strong className="font-mono text-slate-800">joshsombrero.apec@gmail.com</strong>
+                      <strong className="font-mono text-slate-800">jsombrero19@gmail.com</strong>
                     </p>
                   </div>
                 </div>

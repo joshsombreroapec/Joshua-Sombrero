@@ -25,6 +25,7 @@ export const auth = getAuth(app);
 
 export const AUTHORIZED_JO_APPROVER_EMAILS = new Set([
   'joshsombrero.apec@gmail.com',
+  'jsombrero19@gmail.com',
   'jmerquiado@gmail.com',
   'jmerquiado.apec@gmail.com',
 ]);
