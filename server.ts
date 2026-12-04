@@ -2101,10 +2101,12 @@ app.use((req, res, next) => {
   function applyPersistedJoApprovals(
     spreadsheetId: string,
     region: JoSheetRegion,
-    records: SyncedJoRecord[]
+    records: SyncedJoRecord[],
+    fetchedViaApi = false
   ): SyncedJoRecord[] {
     const approvals = loadJoApprovals();
     let approvalsDirty = false;
+    const now = Date.now();
     const updated = records.map((rec) => {
       const key = makeJoApprovalKey(spreadsheetId, region, rec.joNo);
       const saved = approvals[key];
@@ -2125,6 +2127,16 @@ app.use((req, res, next) => {
       }
 
       if (!saved) {
+        return rec;
+      }
+
+      // If this approval was previously synced to Google Sheets and a live real-time Sheets API v4
+      // read now shows Column Q cleared/changed in the spreadsheet, reflect the sheet's state in the web app.
+      const savedTime = saved.approvedAt ? Date.parse(saved.approvedAt) : 0;
+      const pastGraceWindow = !savedTime || Number.isNaN(savedTime) || now - savedTime > 15000;
+      if (fetchedViaApi && saved.syncedToGoogleSheet && pastGraceWindow) {
+        delete approvals[key];
+        approvalsDirty = true;
         return rec;
       }
 
@@ -2451,6 +2463,7 @@ app.use((req, res, next) => {
     sheetWriteMethod?: 'service_account' | 'webhook' | 'none';
     sheetWriteWarning?: string | null;
     pendingSheetSyncCount?: number;
+    syncedViaApi?: boolean;
   }
 
   interface DiscoveredSheetTab {
@@ -2959,14 +2972,22 @@ app.use((req, res, next) => {
     matchedTab: DiscoveredSheetTab | null,
     siteMap: Map<string, string>,
     authToken?: string
-  ): Promise<{ records: SyncedJoRecord[]; timedOut: boolean; authError: boolean; apiError?: string }> {
+  ): Promise<{
+    records: SyncedJoRecord[];
+    timedOut: boolean;
+    authError: boolean;
+    fetchedViaApi: boolean;
+    apiError?: string;
+  }> {
     if (!matchedTab) {
-      return { records: [], timedOut: false, authError: false };
+      return { records: [], timedOut: false, authError: false, fetchedViaApi: false };
     }
 
     let rows: string[][] = [];
     let timedOut = false;
     let authError = false;
+    let fetchedViaApi = false;
+    let apiStatus = 0;
     let apiError: string | undefined;
 
     // 1. Primary path when token available: Google Sheets API v4 (fast & always real-time)
@@ -2980,12 +3001,14 @@ app.use((req, res, next) => {
           headers: { Authorization: `Bearer ${authToken}` },
           signal: AbortSignal.timeout(12000),
         });
+        apiStatus = apiResp.status;
         if (apiResp.status === 401 || apiResp.status === 403) {
           authError = true;
           const errJson: any = await apiResp.json().catch(() => ({}));
           apiError = errJson?.error?.message || `HTTP ${apiResp.status}`;
         } else if (apiResp.ok) {
           const parsed: any = await apiResp.json();
+          fetchedViaApi = true;
           if (Array.isArray(parsed.values) && parsed.values.length > 1) {
             rows = parsed.values.map((r: any[]) =>
               r.map((c) => (c !== undefined && c !== null ? String(c) : ''))
@@ -2999,8 +3022,8 @@ app.use((req, res, next) => {
       }
     }
 
-    // 2. Public CSV export (automatic, no login required; skip if OAuth token itself was rejected)
-    if (rows.length === 0 && !authError && matchedTab.gid) {
+    // 2. Public CSV export (automatic fallback when unauthenticated or OAuth token expired)
+    if (rows.length === 0 && (!authError || apiStatus === 401) && matchedTab.gid) {
       try {
         const exportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
           spreadsheetId
@@ -3026,6 +3049,9 @@ app.use((req, res, next) => {
               relax_column_count: true,
               skip_empty_lines: false,
             }) as string[][];
+            if (rows.length > 0) {
+              authError = false;
+            }
           } else {
             authError = true;
           }
@@ -3037,7 +3063,7 @@ app.use((req, res, next) => {
       }
     }
 
-    if (rows.length <= 1) return { records: [], timedOut, authError };
+    if (rows.length <= 1) return { records: [], timedOut, authError, fetchedViaApi, apiError };
 
     // Locate the header row (handles sheets with a title/group row above headers)
     let headerRowIndex = 0;
@@ -3147,7 +3173,7 @@ app.use((req, res, next) => {
       });
     }
 
-    return { records: result, timedOut: false, authError: false };
+    return { records: result, timedOut: false, authError: false, fetchedViaApi, apiError };
   }
 
   let joSheetsInFlight: Promise<{
@@ -3323,8 +3349,18 @@ app.use((req, res, next) => {
             'Sign in with Google to load WebNorth and WebSouth from this Google Sheet.';
         }
 
-        finalNorth = applyPersistedJoApprovals(activeCfg.spreadsheetId, 'NorthJO', finalNorth);
-        finalSouth = applyPersistedJoApprovals(activeCfg.spreadsheetId, 'SouthJO', finalSouth);
+        finalNorth = applyPersistedJoApprovals(
+          activeCfg.spreadsheetId,
+          'NorthJO',
+          finalNorth,
+          northRes.fetchedViaApi
+        );
+        finalSouth = applyPersistedJoApprovals(
+          activeCfg.spreadsheetId,
+          'SouthJO',
+          finalSouth,
+          southRes.fetchedViaApi
+        );
 
         const sourceConfig: JoSourceConfigStatus = {
           spreadsheetId: activeCfg.spreadsheetId,
@@ -3337,6 +3373,7 @@ app.use((req, res, next) => {
           missingTabs,
           needsAuth,
           syncNotice,
+          syncedViaApi: Boolean(northRes.fetchedViaApi || southRes.fetchedViaApi),
           ...buildJoSourceWriteMeta(activeCfg.spreadsheetId),
         };
 
@@ -4336,9 +4373,46 @@ app.use((req, res, next) => {
         ? req.body.approvals
         : [];
 
-      mergeExternalJoApprovals(activeSpreadsheetId, incomingApprovals);
-
       const currentSheets = await ensureJoSheetsCache(token, false);
+      const existingApprovals = loadJoApprovals();
+      const sheetRowLookup = new Map<string, SyncedJoRecord>();
+      for (const r of [...currentSheets.northJo, ...currentSheets.southJo]) {
+        if (r.joNo) {
+          sheetRowLookup.set(`${r.region}::${r.joNo.trim().toUpperCase()}`, r);
+        }
+      }
+
+      const filteredIncoming = incomingApprovals.filter((item: any) => {
+        if (!item || typeof item !== 'object') return false;
+        const itemRegion: JoSheetRegion | null =
+          item.region === 'SouthJO'
+            ? 'SouthJO'
+            : item.region === 'NorthJO'
+              ? 'NorthJO'
+              : null;
+        const joNo = String(item.joNo || '').trim();
+        if (!itemRegion || !joNo) return false;
+        const sheetRec = sheetRowLookup.get(`${itemRegion}::${joNo.toUpperCase()}`);
+        const sheetApproved = Boolean(
+          sheetRec &&
+            (sheetRec.webAppApproval || '').toUpperCase().includes('APPROVED') &&
+            !(sheetRec.webAppApproval || '').toUpperCase().includes('DISAPPROVED')
+        );
+        const key = makeJoApprovalKey(activeSpreadsheetId, itemRegion, joNo);
+        if (
+          currentSheets.sourceConfig.syncedViaApi &&
+          Boolean(item.syncedToGoogleSheet) &&
+          sheetRec &&
+          !sheetApproved &&
+          !existingApprovals[key]
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      mergeExternalJoApprovals(activeSpreadsheetId, filteredIncoming);
+
       const northSheetName =
         currentSheets.sourceConfig.matchedNorthSheet || activeCfg.northSheetName;
       const southSheetName =
@@ -4652,8 +4726,8 @@ app.use((req, res, next) => {
         ...buildJoSourceWriteMeta(activeSpreadsheetId),
       };
 
-      // Force-refresh live from the Google Sheet when Column Q write succeeded via OAuth
-      if (syncedToGoogleSheet && token) {
+      // Force-refresh live from the Google Sheet when Column Q write succeeded via OAuth or Service Account
+      if (syncedToGoogleSheet && (token || serviceAccountHealth.sheetAccessOk)) {
         try {
           const refreshed = await ensureJoSheetsCache(token, true);
           northJo = refreshed.northJo;
@@ -4838,7 +4912,7 @@ app.use((req, res, next) => {
         ...buildJoSourceWriteMeta(activeSpreadsheetId),
       };
 
-      if (clearRes.synced && token) {
+      if (clearRes.synced && (token || serviceAccountHealth.sheetAccessOk)) {
         try {
           const refreshed = await ensureJoSheetsCache(token, true);
           northJo = refreshed.northJo;

@@ -28,18 +28,23 @@ service cloud.firestore {
     }
 
     function isAuthorizedApprover() {
-      return isVerifiedUser() && (
-        request.auth.token.email == 'joshsombrero.apec@gmail.com' ||
-        request.auth.token.email == 'jsombrero19@gmail.com' ||
-        request.auth.token.email == 'jmerquiado@gmail.com' ||
-        request.auth.token.email == 'jmerquiado.apec@gmail.com'
-      );
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() in [
+          'joshsombrero.apec@gmail.com',
+          'jsombrero19@gmail.com',
+          'jmerquiado@gmail.com',
+          'jmerquiado.apec@gmail.com'
+        ];
     }
 
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'joshsombrero.apec@gmail.com' ||
-        request.auth.token.email == 'jsombrero19@gmail.com' ||
+        (request.auth.token.email is string &&
+          request.auth.token.email.lower() in [
+            'joshsombrero.apec@gmail.com',
+            'jsombrero19@gmail.com'
+          ]) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -146,8 +151,7 @@ service cloud.firestore {
 
     match /jo_approvals/{approvalId} {
       allow get: if isAuthorizedApprover() && isValidId(approvalId);
-      allow list: if isAuthorizedApprover() &&
-        existing().status == 'APPROVED';
+      allow list: if isAuthorizedApprover() && existing().status == 'APPROVED';
 
       allow create: if isAuthorizedApprover() &&
         isValidId(approvalId) &&
@@ -180,29 +184,34 @@ service cloud.firestore {
     }
 
     match /app_config/{configId} {
-      allow get: if isAuthorizedApprover() && configId == 'jo_source';
+      allow get: if isAuthorizedApprover() && isValidId(configId) && configId == 'jo_source';
       allow list, delete: if false;
 
       allow create: if isAuthorizedApprover() &&
+        isValidId(configId) &&
         configId == 'jo_source' &&
         isValidJoSourceConfig(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
 
       allow update: if isAuthorizedApprover() &&
+        isValidId(configId) &&
         configId == 'jo_source' &&
         isValidJoSourceConfig(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'spreadsheetId',
-          'spreadsheetUrl',
-          'northSheetName',
-          'southSheetName',
-          'updatedByUid',
-          'updatedByName',
-          'updatedAt'
-        ]);
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'spreadsheetId',
+            'spreadsheetUrl',
+            'northSheetName',
+            'southSheetName',
+            'updatedByUid',
+            'updatedByName',
+            'updatedAt'
+          ]) ||
+          isAdmin()
+        );
     }
 
     match /admins/{userId} {

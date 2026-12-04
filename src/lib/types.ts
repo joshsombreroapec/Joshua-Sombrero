@@ -390,6 +390,7 @@ export interface JoSourceConfigStatus {
   sheetWriteMethod?: 'service_account' | 'webhook' | 'none';
   sheetWriteWarning?: string | null;
   pendingSheetSyncCount?: number;
+  syncedViaApi?: boolean;
 }
 
 export interface SyncedJoSheetsResponse {
