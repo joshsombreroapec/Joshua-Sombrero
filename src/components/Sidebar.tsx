@@ -59,6 +59,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const mainNavItems = [
     {
+      id: 'projects' as ActiveTab,
+      label: 'Projects',
+      icon: Building2,
+      badge: '37',
+    },
+    {
+      id: 'directory' as ActiveTab,
+      label: 'Units Directory',
+      icon: Search,
+      badge: connectionStatus?.totalRecords ? `${connectionStatus.totalRecords.toLocaleString()}` : null,
+    },
+    {
       id: 'dashboard' as ActiveTab,
       label: 'Dashboard',
       icon: LayoutDashboard,
@@ -69,18 +81,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: 'Management Report',
       icon: FileText,
       badge: null,
-    },
-    {
-      id: 'directory' as ActiveTab,
-      label: 'Units Directory',
-      icon: Search,
-      badge: connectionStatus?.totalRecords ? `${connectionStatus.totalRecords.toLocaleString()}` : null,
-    },
-    {
-      id: 'projects' as ActiveTab,
-      label: 'Projects',
-      icon: Building2,
-      badge: '37',
     },
   ];
 
@@ -105,7 +105,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Sidebar Container */}
       <aside
-        className={`fixed md:sticky top-0 bottom-0 left-0 z-50 bg-[#0F172A] text-slate-100 flex flex-col border-r border-[#CBD5E1]/20 transition-all duration-300 ease-in-out md:translate-x-0 ${
+        className={`fixed md:sticky top-0 bottom-0 left-0 z-50 md:h-screen bg-[#0F172A] text-slate-100 flex flex-col border-r border-[#CBD5E1]/20 transition-all duration-300 ease-in-out md:translate-x-0 ${
           mobileOpen ? 'translate-x-0' : '-translate-x-full'
         } ${isCollapsed ? 'w-18' : 'w-64 md:w-68'}`}
       >

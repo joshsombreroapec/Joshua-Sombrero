@@ -4,8 +4,6 @@ import {
   Menu,
   RotateCw,
   AlertCircle,
-  PanelLeftClose,
-  PanelLeftOpen,
 } from 'lucide-react';
 import { initAuth } from './lib/auth';
 import {
@@ -242,7 +240,11 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col md:flex-row antialiased selection:bg-[#2563eb] selection:text-white">
+    <div
+      className={`min-h-screen bg-[#f8fafc] dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col md:flex-row antialiased selection:bg-[#2563eb] selection:text-white ${
+        activeTab === 'directory' ? 'md:h-screen md:overflow-hidden' : ''
+      }`}
+    >
       {/* Sidebar Navigation with expand/collapse */}
       <Sidebar
         activeTab={activeTab}
@@ -262,9 +264,13 @@ export default function App() {
       />
 
       {/* Main Content Area - Slate/Grayish Blue background #E2E8F0 */}
-      <div className="flex-1 flex flex-col min-w-0 bg-[#E2E8F0] min-h-screen">
+      <div
+        className={`flex-1 flex flex-col min-w-0 bg-[#E2E8F0] min-h-screen ${
+          activeTab === 'directory' ? 'md:min-h-0 md:h-full md:overflow-hidden' : ''
+        }`}
+      >
         {/* Top Header Bar - Slate #1E293B with Logo Top-Left */}
-        <header className="sticky top-0 z-30 bg-[#1E293B] text-white border-b border-[#CBD5E1]/30 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-4 shadow-sm">
+        <header className="sticky top-0 z-30 shrink-0 bg-[#1E293B] text-white border-b border-[#CBD5E1]/30 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-4 shadow-sm">
           <div className="flex items-center gap-3.5 min-w-0">
             {/* Mobile menu toggle */}
             <button
@@ -273,19 +279,6 @@ export default function App() {
               title="Open mobile navigation"
             >
               <Menu className="w-5 h-5" />
-            </button>
-
-            {/* Desktop Expand / Collapse button on top header */}
-            <button
-              onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
-              className="hidden md:flex p-1.5 text-slate-300 hover:text-white hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
-              title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            >
-              {isSidebarCollapsed ? (
-                <PanelLeftOpen className="w-4 h-4 text-[#38bdf8]" />
-              ) : (
-                <PanelLeftClose className="w-4 h-4" />
-              )}
             </button>
 
             {/* Logo top-left in the header */}
@@ -355,7 +348,11 @@ export default function App() {
         )}
 
         {/* Main Body */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main
+          className={`flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto ${
+            activeTab === 'directory' ? 'md:min-h-0 md:flex md:flex-col md:py-5' : ''
+          }`}
+        >
           {activeTab === 'dashboard' && (
             <DashboardView
               analytics={analytics}

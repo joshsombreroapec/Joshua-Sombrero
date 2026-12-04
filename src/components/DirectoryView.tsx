@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Filter,
   ChevronLeft,
@@ -45,6 +45,13 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   const [showFiltersMobile, setShowFiltersMobile] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [pagination?.page]);
 
   const handleExportCSV = async () => {
     setIsExporting(true);
@@ -108,9 +115,9 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 md:flex-1 md:min-h-0 md:flex md:flex-col md:space-y-3">
       {/* Main Filters Bar - Slate #334155 */}
-      <div className="p-4 rounded-2xl bg-[#334155] border border-[#CBD5E1]/30 shadow-md space-y-3 text-white">
+      <div className="shrink-0 p-4 rounded-2xl bg-[#334155] border border-[#CBD5E1]/30 shadow-md space-y-3 text-white">
         {/* Filters Top Header with Reset and Mobile Toggle */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -253,22 +260,6 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
               )}
               <span>{isExporting ? 'Exporting...' : 'Export CSV'}</span>
             </button>
-
-            {summary?.distinctValues.stages && (
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs text-white font-bold shrink-0">Stage:</span>
-                <div className="w-36">
-                  <MultiSelectCheckboxFilter
-                    options={summary.distinctValues.stages}
-                    value={filters.stage}
-                    onChange={(val) => onFilterChange({ stage: val })}
-                    placeholder="All Stages"
-                    compact
-                    align="right"
-                  />
-                </div>
-              </div>
-            )}
           </div>
         </div>
 
@@ -337,9 +328,9 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
       </div>
 
       {/* Directory Table Card - Container #FFFFFF, borders #CBD5E1 */}
-      <div className="rounded-2xl bg-[#FFFFFF] border border-[#CBD5E1] shadow-sm overflow-hidden">
+      <div className="rounded-2xl bg-[#FFFFFF] border border-[#CBD5E1] shadow-sm overflow-hidden md:flex-1 md:min-h-0 md:flex md:flex-col">
         {/* Table Header Bar with counts and page size */}
-        <div className="p-3.5 px-4 bg-[#F8FAFC] border-b border-[#CBD5E1] flex flex-wrap items-center justify-between gap-3">
+        <div className="shrink-0 p-3.5 px-4 bg-[#F8FAFC] border-b border-[#CBD5E1] flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <span className="text-xs font-bold text-[#1E293B]">
               Matching Records:
@@ -367,7 +358,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
 
         {/* Loading Skeleton Cards / Table State */}
         {isLoading ? (
-          <div className="p-4 space-y-3">
+          <div className="p-4 space-y-3 md:flex-1 md:overflow-y-auto">
             {[...Array(6)].map((_, i) => (
               <div
                 key={i}
@@ -388,7 +379,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
             ))}
           </div>
         ) : records.length === 0 ? (
-          <div className="p-12 text-center space-y-3">
+          <div className="p-12 text-center space-y-3 md:flex-1 md:flex md:flex-col md:items-center md:justify-center">
             <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center mx-auto text-[#334155]">
               <Filter className="w-6 h-6" />
             </div>
@@ -404,10 +395,13 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div
+            ref={tableScrollRef}
+            className="overflow-auto max-h-[65vh] md:max-h-none md:flex-1 md:min-h-0"
+          >
             <table className="w-full text-left text-xs">
               {/* Table header background #1E293B, text #FFFFFF */}
-              <thead className="bg-[#1E293B] text-white border-b-2 border-[#CBD5E1] uppercase font-extrabold text-[11px] tracking-wider select-none">
+              <thead className="sticky top-0 z-10 bg-[#1E293B] text-white border-b-2 border-[#CBD5E1] uppercase font-extrabold text-[11px] tracking-wider select-none shadow-xs">
                 <tr>
                   <th className="py-3 px-4 text-white">Unit Identification</th>
                   <th className="py-3 px-4 text-white">Project & Area</th>
@@ -522,7 +516,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
 
         {/* Pagination Bar */}
         {pagination && pagination.totalPages > 1 && (
-          <div className="p-3.5 px-4 bg-[#F8FAFC] border-t border-[#CBD5E1] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+          <div className="shrink-0 p-3.5 px-4 bg-[#F8FAFC] border-t border-[#CBD5E1] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
             <span className="text-[#334155] font-semibold">
               Showing Page <strong className="text-[#1E293B] font-extrabold">{pagination.page}</strong> of{' '}
               <strong className="text-[#1E293B] font-extrabold">{pagination.totalPages.toLocaleString()}</strong> ({pagination.totalRecords.toLocaleString()} items)
