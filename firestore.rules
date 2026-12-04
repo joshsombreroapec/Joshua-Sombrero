@@ -79,9 +79,9 @@ service cloud.firestore {
         data.region.size() <= 16 &&
         (data.region == 'NorthJO' || data.region == 'SouthJO') &&
         data.joNo is string &&
-        data.joNo.size() >= 2 &&
+        data.joNo.size() >= 1 &&
         data.joNo.size() <= 100 &&
-        data.joNo.matches('^[a-zA-Z0-9_\\-./ ]+$') &&
+        data.joNo.matches('^[a-zA-Z0-9_\\-./#():, ]+$') &&
         data.rowNumber is int &&
         data.rowNumber >= 1 &&
         data.rowNumber <= 100000 &&
@@ -103,12 +103,51 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidJoSourceConfig(data) {
+      return data.keys().hasAll([
+          'spreadsheetId',
+          'spreadsheetUrl',
+          'northSheetName',
+          'southSheetName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'spreadsheetId',
+          'spreadsheetUrl',
+          'northSheetName',
+          'southSheetName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ]) &&
+        data.spreadsheetId is string &&
+        data.spreadsheetId.size() >= 10 &&
+        data.spreadsheetId.size() <= 120 &&
+        data.spreadsheetId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.spreadsheetUrl is string &&
+        data.spreadsheetUrl.size() >= 10 &&
+        data.spreadsheetUrl.size() <= 500 &&
+        data.northSheetName is string &&
+        data.northSheetName.size() >= 1 &&
+        data.northSheetName.size() <= 100 &&
+        data.southSheetName is string &&
+        data.southSheetName.size() >= 1 &&
+        data.southSheetName.size() <= 100 &&
+        data.updatedByUid is string &&
+        data.updatedByUid.size() >= 1 &&
+        data.updatedByUid.size() <= 128 &&
+        data.updatedByName is string &&
+        data.updatedByName.size() >= 1 &&
+        data.updatedByName.size() <= 120 &&
+        data.updatedAt is timestamp;
+    }
+
     match /jo_approvals/{approvalId} {
       allow get: if isAuthorizedApprover() && isValidId(approvalId);
       allow list: if isAuthorizedApprover() &&
-        existing().status == 'APPROVED' &&
-        existing().spreadsheetId is string &&
-        existing().spreadsheetId.size() >= 10;
+        existing().status == 'APPROVED';
 
       allow create: if isAuthorizedApprover() &&
         isValidId(approvalId) &&
@@ -138,6 +177,32 @@ service cloud.firestore {
         );
 
       allow delete: if isAuthorizedApprover() && isValidId(approvalId);
+    }
+
+    match /app_config/{configId} {
+      allow get: if isAuthorizedApprover() && configId == 'jo_source';
+      allow list, delete: if false;
+
+      allow create: if isAuthorizedApprover() &&
+        configId == 'jo_source' &&
+        isValidJoSourceConfig(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAuthorizedApprover() &&
+        configId == 'jo_source' &&
+        isValidJoSourceConfig(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'spreadsheetId',
+          'spreadsheetUrl',
+          'northSheetName',
+          'southSheetName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ]);
     }
 
     match /admins/{userId} {

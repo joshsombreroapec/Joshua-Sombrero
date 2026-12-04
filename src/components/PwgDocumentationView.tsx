@@ -13,6 +13,9 @@ import {
   Lock,
   Eye,
   EyeOff,
+  Link2,
+  ExternalLink,
+  Pencil,
 } from 'lucide-react';
 import {
   JoSheetRegion,
@@ -25,6 +28,7 @@ import {
   approveSyncedJoRecord,
   removeJoSheetApproval,
   reconcileJoApprovalsWithServer,
+  updateJoDataSource,
 } from '../lib/api';
 import {
   auth,
@@ -37,12 +41,16 @@ import {
 } from '../lib/auth';
 import {
   FirestoreJoApproval,
+  FirestoreJoSourceConfig,
   canUseLiveFirestoreSync,
+  extractSpreadsheetIdFromLink,
   isAuthorizedApproverEmail,
   markJoApprovalSheetSyncedInFirestore,
   removeJoApprovalFromFirestore,
   saveJoApprovalToFirestore,
+  saveJoSourceConfigToFirestore,
   subscribeJoApprovals,
+  subscribeJoSourceConfig,
 } from '../lib/firebase';
 import { parseMultiFilter } from '../lib/filterUtils';
 import {
@@ -51,6 +59,64 @@ import {
 } from './MultiSelectCheckboxFilter';
 
 const DEFAULT_JO_SPREADSHEET_ID = '1pWrABJLlKYkCwarx-Q3LTtYQEBNUHb6rGUckfZD9FM8';
+const JO_SOURCE_STORAGE_KEY = 'pwg_jo_source_config_v1';
+
+interface LocalSavedJoSource {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  northSheetName?: string;
+  southSheetName?: string;
+  savedAt: string;
+}
+
+const buildSheetUrlFromId = (spreadsheetId: string) =>
+  `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/edit`;
+
+const readLocalSavedJoSource = (): LocalSavedJoSource | null => {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(JO_SOURCE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const id = extractSpreadsheetIdFromLink(
+      String(parsed?.spreadsheetUrl || parsed?.spreadsheetId || '')
+    );
+    if (!id) return null;
+    const url = String(parsed?.spreadsheetUrl || '').trim() || buildSheetUrlFromId(id);
+    return {
+      spreadsheetId: id,
+      spreadsheetUrl: url,
+      northSheetName: parsed?.northSheetName ? String(parsed.northSheetName) : undefined,
+      southSheetName: parsed?.southSheetName ? String(parsed.southSheetName) : undefined,
+      savedAt: String(parsed?.savedAt || new Date().toISOString()),
+    };
+  } catch {
+    return null;
+  }
+};
+
+const writeLocalSavedJoSource = (cfg: {
+  spreadsheetId: string;
+  spreadsheetUrl?: string;
+  northSheetName?: string;
+  southSheetName?: string;
+}): LocalSavedJoSource => {
+  const payload: LocalSavedJoSource = {
+    spreadsheetId: cfg.spreadsheetId,
+    spreadsheetUrl: (cfg.spreadsheetUrl || '').trim() || buildSheetUrlFromId(cfg.spreadsheetId),
+    ...(cfg.northSheetName ? { northSheetName: cfg.northSheetName } : {}),
+    ...(cfg.southSheetName ? { southSheetName: cfg.southSheetName } : {}),
+    savedAt: new Date().toISOString(),
+  };
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(JO_SOURCE_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+  return payload;
+};
 
 const getTodayIso = () => new Date().toISOString().split('T')[0];
 
@@ -127,6 +193,18 @@ export const PwgDocumentationView: React.FC = () => {
   // Automatic live Firebase database & Sheet sync state
   const [firebaseUser, setFirebaseUser] = useState<User | null>(() => auth.currentUser);
   const [firestoreApprovals, setFirestoreApprovals] = useState<FirestoreJoApproval[]>([]);
+  const [firestoreSourceConfig, setFirestoreSourceConfig] = useState<FirestoreJoSourceConfig | null>(null);
+  const [savedLocalSource, setSavedLocalSource] = useState<LocalSavedJoSource | null>(() =>
+    readLocalSavedJoSource()
+  );
+  const [sheetLinkInput, setSheetLinkInput] = useState<string>(
+    () => readLocalSavedJoSource()?.spreadsheetUrl || ''
+  );
+  const [isEditingSheetLink, setIsEditingSheetLink] = useState<boolean>(
+    () => !readLocalSavedJoSource()
+  );
+  const [isSavingSheetLink, setIsSavingSheetLink] = useState(false);
+  const [sheetLinkError, setSheetLinkError] = useState<string | null>(null);
   const [hasGoogleSession, setHasGoogleSession] = useState<boolean>(() => Boolean(getAccessToken()));
   const [isConnectingDb, setIsConnectingDb] = useState(false);
   const [isRefreshingSheet, setIsRefreshingSheet] = useState(false);
@@ -134,6 +212,7 @@ export const PwgDocumentationView: React.FC = () => {
   const syncedModalPreviewRef = useRef<HTMLDivElement>(null);
   const isApprovingRef = useRef(false);
   const lastReconciledSigRef = useRef('');
+  const restoredSourceIdRef = useRef<string>('');
 
   const isLiveDbConnected = Boolean(
     firebaseUser &&
@@ -141,7 +220,13 @@ export const PwgDocumentationView: React.FC = () => {
       isAuthorizedApproverEmail(firebaseUser.email)
   );
   const activeSpreadsheetId =
-    syncedData?.spreadsheetId || DEFAULT_JO_SPREADSHEET_ID;
+    syncedData?.spreadsheetId || savedLocalSource?.spreadsheetId || DEFAULT_JO_SPREADSHEET_ID;
+  const activeSavedSheetUrl =
+    firestoreSourceConfig?.spreadsheetUrl ||
+    savedLocalSource?.spreadsheetUrl ||
+    syncedData?.sourceConfig?.spreadsheetUrl ||
+    buildSheetUrlFromId(activeSpreadsheetId);
+  const hasSavedSheetLink = Boolean(firestoreSourceConfig || savedLocalSource);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -155,7 +240,41 @@ export const PwgDocumentationView: React.FC = () => {
       if (silent && isApprovingRef.current) return;
       if (!silent) setIsLoadingSynced(true);
       try {
-        const res = await fetchSyncedJoSheets(forceRefresh, explicitToken);
+        let res = await fetchSyncedJoSheets(forceRefresh, explicitToken);
+        const localCfg = readLocalSavedJoSource();
+        if (
+          localCfg &&
+          localCfg.spreadsheetId !== res.spreadsheetId &&
+          (Boolean(explicitToken) || restoredSourceIdRef.current !== localCfg.spreadsheetId)
+        ) {
+          restoredSourceIdRef.current = localCfg.spreadsheetId;
+          try {
+            res = await updateJoDataSource(
+              localCfg.spreadsheetUrl,
+              localCfg.northSheetName || 'WebNorth',
+              localCfg.southSheetName || 'WebSouth',
+              explicitToken || getAccessToken()
+            );
+          } catch (restoreErr: any) {
+            restoredSourceIdRef.current = '';
+            console.warn('Auto-restore saved JO sheet source notice:', restoreErr?.message);
+          }
+        } else if (
+          !localCfg &&
+          res.spreadsheetId &&
+          res.spreadsheetId !== DEFAULT_JO_SPREADSHEET_ID
+        ) {
+          const persisted = writeLocalSavedJoSource({
+            spreadsheetId: res.spreadsheetId,
+            spreadsheetUrl: res.sourceConfig?.spreadsheetUrl,
+            northSheetName: res.sourceConfig?.matchedNorthSheet || res.sourceConfig?.northSheetName,
+            southSheetName: res.sourceConfig?.matchedSouthSheet || res.sourceConfig?.southSheetName,
+          });
+          setSavedLocalSource(persisted);
+          setSheetLinkInput(persisted.spreadsheetUrl);
+          setIsEditingSheetLink(false);
+        }
+
         if (silent && isApprovingRef.current) return;
         setSyncedData(res);
         setHasGoogleSession(Boolean(explicitToken || getAccessToken()));
@@ -179,6 +298,7 @@ export const PwgDocumentationView: React.FC = () => {
       setFirebaseUser(u);
       if (!u) {
         setFirestoreApprovals([]);
+        setFirestoreSourceConfig(null);
       }
     });
     return () => {
@@ -187,8 +307,73 @@ export const PwgDocumentationView: React.FC = () => {
     };
   }, []);
 
+  // Automatically subscribe live to Cloud Firestore /app_config/jo_source (one-time persistent sheet link)
+  useEffect(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified || !isAuthorizedApproverEmail(firebaseUser.email)) {
+      setFirestoreSourceConfig(null);
+      return;
+    }
+
+    const unsubSource = subscribeJoSourceConfig(
+      (fsCfg) => {
+        setFirestoreSourceConfig(fsCfg);
+        if (fsCfg) {
+          const persisted = writeLocalSavedJoSource({
+            spreadsheetId: fsCfg.spreadsheetId,
+            spreadsheetUrl: fsCfg.spreadsheetUrl,
+            northSheetName: fsCfg.northSheetName,
+            southSheetName: fsCfg.southSheetName,
+          });
+          setSavedLocalSource(persisted);
+          setSheetLinkInput((prev) => (isEditingSheetLink ? prev : persisted.spreadsheetUrl));
+          setIsEditingSheetLink(false);
+
+          if (
+            syncedData &&
+            syncedData.spreadsheetId !== fsCfg.spreadsheetId &&
+            restoredSourceIdRef.current !== fsCfg.spreadsheetId
+          ) {
+            restoredSourceIdRef.current = fsCfg.spreadsheetId;
+            updateJoDataSource(
+              fsCfg.spreadsheetUrl,
+              fsCfg.northSheetName || 'WebNorth',
+              fsCfg.southSheetName || 'WebSouth',
+              getAccessToken()
+            )
+              .then((updated) => {
+                setSyncedData(updated);
+                setErrorMessage(null);
+              })
+              .catch((err) => {
+                restoredSourceIdRef.current = '';
+                console.warn('Cloud sheet source auto-switch notice:', err?.message);
+              });
+          }
+        } else {
+          const localCfg = readLocalSavedJoSource();
+          if (localCfg && canUseLiveFirestoreSync()) {
+            saveJoSourceConfigToFirestore({
+              spreadsheetId: localCfg.spreadsheetId,
+              spreadsheetUrl: localCfg.spreadsheetUrl,
+              northSheetName: localCfg.northSheetName || 'WebNorth',
+              southSheetName: localCfg.southSheetName || 'WebSouth',
+            }).catch((err) => {
+              console.warn('Promote local sheet link to Firestore notice:', err?.message);
+            });
+          }
+        }
+      },
+      (err) => {
+        console.warn('Firestore source config sync notice:', err.message);
+      }
+    );
+
+    return () => unsubSource();
+  }, [firebaseUser, syncedData?.spreadsheetId, isEditingSheetLink]);
+
   // Automatically subscribe live to Cloud Firestore /jo_approvals when authenticated
   useEffect(() => {
+    setFirestoreApprovals([]);
     if (!firebaseUser || !firebaseUser.emailVerified || !isAuthorizedApproverEmail(firebaseUser.email)) {
       return;
     }
@@ -199,7 +384,7 @@ export const PwgDocumentationView: React.FC = () => {
         setFirestoreApprovals(items);
       },
       (err) => {
-        console.warn('Firestore live approval sync notice:', err.message);
+        setErrorMessage(`Live database sync notice: ${err.message}`);
       }
     );
 
@@ -236,9 +421,12 @@ export const PwgDocumentationView: React.FC = () => {
   // Reconcile live Firestore approvals with server cache and Google Sheets Column Q automatically
   useEffect(() => {
     if (!syncedData) return;
-    if (firestoreApprovals.length === 0) return;
+    const sheetScopedApprovals = firestoreApprovals.filter(
+      (a) => a.spreadsheetId === activeSpreadsheetId
+    );
+    if (sheetScopedApprovals.length === 0) return;
 
-    const sig = `${activeSpreadsheetId}|${hasGoogleSession ? 'oauth' : 'noauth'}|${firestoreApprovals
+    const sig = `${activeSpreadsheetId}|${hasGoogleSession ? 'oauth' : 'noauth'}|${sheetScopedApprovals
       .map((a) => `${a.id}:${a.syncedToGoogleSheet ? 1 : 0}`)
       .sort()
       .join(',')}`;
@@ -256,7 +444,7 @@ export const PwgDocumentationView: React.FC = () => {
           }
         }
 
-        for (const fsItem of firestoreApprovals) {
+        for (const fsItem of sheetScopedApprovals) {
           const sheetRow = sheetRowsMap.get(
             `${fsItem.region}::${fsItem.joNo.trim().toUpperCase()}`
           );
@@ -277,7 +465,7 @@ export const PwgDocumentationView: React.FC = () => {
         }
 
         const res = await reconcileJoApprovalsWithServer(
-          firestoreApprovals.map((a) => ({
+          sheetScopedApprovals.map((a) => ({
             spreadsheetId: a.spreadsheetId,
             region: a.region,
             joNo: a.joNo,
@@ -635,6 +823,90 @@ export const PwgDocumentationView: React.FC = () => {
     }
   };
 
+  const handleSaveOneTimeSheetLink = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const rawLink = sheetLinkInput.trim();
+    const parsedId = extractSpreadsheetIdFromLink(rawLink);
+    if (!parsedId) {
+      setSheetLinkError(
+        'Please paste a valid Google Sheets link (e.g. https://docs.google.com/spreadsheets/d/...).'
+      );
+      return;
+    }
+
+    setIsSavingSheetLink(true);
+    setSheetLinkError(null);
+    setUnauthorizedAppUrl(null);
+    try {
+      let token = getAccessToken();
+      let updated: SyncedJoSheetsResponse;
+      try {
+        updated = await updateJoDataSource(rawLink, 'WebNorth', 'WebSouth', token);
+      } catch (firstErr: any) {
+        if (firstErr?.needsAuth) {
+          const signInRes = await googleSignIn(false);
+          if (!signInRes?.accessToken) {
+            throw new Error('Google sign-in was cancelled before accessing this private sheet.');
+          }
+          token = signInRes.accessToken;
+          setHasGoogleSession(true);
+          updated = await updateJoDataSource(rawLink, 'WebNorth', 'WebSouth', token);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const resolvedNorth =
+        updated.sourceConfig?.matchedNorthSheet ||
+        updated.sourceConfig?.northSheetName ||
+        'WebNorth';
+      const resolvedSouth =
+        updated.sourceConfig?.matchedSouthSheet ||
+        updated.sourceConfig?.southSheetName ||
+        'WebSouth';
+      const resolvedUrl =
+        updated.sourceConfig?.spreadsheetUrl ||
+        (/^https?:\/\//i.test(rawLink) ? rawLink : buildSheetUrlFromId(updated.spreadsheetId));
+
+      const savedLocal = writeLocalSavedJoSource({
+        spreadsheetId: updated.spreadsheetId,
+        spreadsheetUrl: resolvedUrl,
+        northSheetName: resolvedNorth,
+        southSheetName: resolvedSouth,
+      });
+      restoredSourceIdRef.current = updated.spreadsheetId;
+      setSavedLocalSource(savedLocal);
+      setSheetLinkInput(savedLocal.spreadsheetUrl);
+      setIsEditingSheetLink(false);
+      setSyncedData(updated);
+      setErrorMessage(null);
+
+      let syncedCloudConfig = false;
+      if (canUseLiveFirestoreSync()) {
+        await saveJoSourceConfigToFirestore({
+          spreadsheetId: updated.spreadsheetId,
+          spreadsheetUrl: savedLocal.spreadsheetUrl,
+          northSheetName: resolvedNorth,
+          southSheetName: resolvedSouth,
+        });
+        syncedCloudConfig = true;
+      }
+
+      showToast(
+        syncedCloudConfig
+          ? 'Google Sheet link saved permanently (cloud + local) — no need to enter it again.'
+          : 'Google Sheet link saved — no need to enter it again when you reopen this page.'
+      );
+    } catch (err: any) {
+      setSheetLinkError(err?.message || 'Failed to save Google Sheet link.');
+      if (typeof err?.authorizedAppUrl === 'string' && err.authorizedAppUrl) {
+        setUnauthorizedAppUrl(err.authorizedAppUrl);
+      }
+    } finally {
+      setIsSavingSheetLink(false);
+    }
+  };
+
   const handleConfirmApprove = async (forceConsentPopup = false) => {
     if (!previewingSyncedJo) return;
     let token = getAccessToken();
@@ -643,22 +915,31 @@ export const PwgDocumentationView: React.FC = () => {
     isApprovingRef.current = true;
     setIsApproving(true);
     setModalError(null);
+    setUnauthorizedAppUrl(null);
     try {
-      // Only launch popup if the user explicitly clicked the consent retry button
-      if (forceConsentPopup) {
-        try {
-          const signInRes = await googleSignIn(true);
-          if (signInRes?.accessToken) {
-            token = signInRes.accessToken;
-            setHasGoogleSession(true);
-          }
-        } catch (signInErr: any) {
-          setModalError(signInErr?.message || 'Google sign-in did not complete.');
-          return;
+      // Ensure authorized Firebase Auth session before committing live database approval
+      if (forceConsentPopup || !canUseLiveFirestoreSync()) {
+        const signInRes = await googleSignIn(forceConsentPopup);
+        if (signInRes?.accessToken) {
+          token = signInRes.accessToken;
+          setHasGoogleSession(true);
         }
       }
 
-      const activeEmail = getCurrentUserEmail() || currentEmail;
+      const signedInUser = auth.currentUser;
+      const activeEmail = (signedInUser?.email || getCurrentUserEmail() || currentEmail || '')
+        .trim()
+        .toLowerCase();
+
+      if (!signedInUser || !signedInUser.emailVerified || !isAuthorizedApproverEmail(activeEmail)) {
+        setModalError(
+          activeEmail
+            ? `"${activeEmail}" is not authorized to sync approvals to the live database. Sign in as jmerquiado@gmail.com, jmerquiado.apec@gmail.com, joshsombrero.apec@gmail.com, or jsombrero19@gmail.com.`
+            : 'Please complete Google Sign-In as an authorized approver to sync this approval to the live database.'
+        );
+        return;
+      }
+
       const result = await approveSyncedJoRecord(
         previewingSyncedJo.region,
         previewingSyncedJo.joNo,
@@ -674,27 +955,35 @@ export const PwgDocumentationView: React.FC = () => {
 
       const targetCol =
         result.targetColumn || getApprovalTargetCol(previewingSyncedJo);
-      const isSyncedToSheet = result.syncedToGoogleSheet !== false;
-      const resolvedRowNumber =
-        result.updatedRecord?.rowNumber || previewingSyncedJo.rowNumber || 1;
+      const isSyncedToSheet = result.syncedToGoogleSheet === true;
+      const resolvedRowNumber = Math.max(
+        0,
+        Math.floor(Number(result.updatedRecord?.rowNumber || previewingSyncedJo.rowNumber || 1))
+      );
+      const targetSpreadsheetId =
+        result.sheets?.spreadsheetId || activeSpreadsheetId;
+      const approverName = (
+        signedInUser.displayName ||
+        (activeEmail ? activeEmail.split('@')[0] : '') ||
+        'Authorized Approver'
+      )
+        .trim()
+        .slice(0, 120);
 
-      let syncedToLiveDb = false;
-      if (canUseLiveFirestoreSync()) {
-        try {
-          syncedToLiveDb = await saveJoApprovalToFirestore({
-            spreadsheetId: result.sheets?.spreadsheetId || activeSpreadsheetId,
-            region: previewingSyncedJo.region,
-            joNo: previewingSyncedJo.joNo,
-            rowNumber: resolvedRowNumber,
-            targetColumn: targetCol,
-            approvedByName:
-              auth.currentUser?.displayName ||
-              (activeEmail ? activeEmail.split('@')[0] : 'Authorized Approver'),
-            syncedToGoogleSheet: isSyncedToSheet,
-          });
-        } catch (dbErr: any) {
-          console.warn('Firestore live approval write notice:', dbErr);
-        }
+      const syncedToLiveDb = await saveJoApprovalToFirestore({
+        spreadsheetId: targetSpreadsheetId,
+        region: previewingSyncedJo.region,
+        joNo: previewingSyncedJo.joNo,
+        rowNumber: resolvedRowNumber,
+        targetColumn: targetCol,
+        approvedByName: approverName,
+        syncedToGoogleSheet: isSyncedToSheet,
+      });
+
+      if (!syncedToLiveDb) {
+        throw new Error(
+          'Live database sync did not complete. Please verify your authorized Google Sign-In and try again.'
+        );
       }
 
       if (result.updatedRecord) {
@@ -719,18 +1008,11 @@ export const PwgDocumentationView: React.FC = () => {
 
       const recSheetLabel =
         previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
-      const approverLabel =
-        result.approvedBy ||
-        activeEmail ||
-        'jmerquiado@gmail.com / jmerquiado.apec@gmail.com / joshsombrero.apec@gmail.com / jsombrero19@gmail.com';
+      const approverLabel = result.approvedBy || activeEmail || approverName;
 
-      if (isSyncedToSheet && syncedToLiveDb) {
+      if (isSyncedToSheet) {
         showToast(
           `${previewingSyncedJo.joNo} approved (${approverLabel}) — synced live to database & Column ${targetCol} (${recSheetLabel}).`
-        );
-      } else if (isSyncedToSheet) {
-        showToast(
-          `${previewingSyncedJo.joNo} approved (${approverLabel}) and reflected in Column ${targetCol} of ${recSheetLabel}.`
         );
       } else {
         showToast(
@@ -738,7 +1020,10 @@ export const PwgDocumentationView: React.FC = () => {
         );
       }
     } catch (err: any) {
-      setModalError(err?.message || 'Failed to approve Job Order.');
+      setModalError(err?.message || 'Failed to approve Job Order and sync to database.');
+      if (typeof err?.authorizedAppUrl === 'string' && err.authorizedAppUrl) {
+        setUnauthorizedAppUrl(err.authorizedAppUrl);
+      }
     } finally {
       isApprovingRef.current = false;
       setIsApproving(false);
@@ -754,9 +1039,10 @@ export const PwgDocumentationView: React.FC = () => {
     isApprovingRef.current = true;
     setIsRemovingApproval(true);
     setModalError(null);
+    setUnauthorizedAppUrl(null);
     try {
-      if (forceConsentPopup) {
-        const signInRes = await googleSignIn(true);
+      if (forceConsentPopup || (isDbOnlyPending && !canUseLiveFirestoreSync())) {
+        const signInRes = await googleSignIn(forceConsentPopup);
         if (!signInRes?.accessToken) {
           setNeedsSheetConsentRetry(true);
           setModalError(
@@ -778,15 +1064,11 @@ export const PwgDocumentationView: React.FC = () => {
       );
 
       if (canUseLiveFirestoreSync()) {
-        try {
-          await removeJoApprovalFromFirestore(
-            result.sheets?.spreadsheetId || activeSpreadsheetId,
-            previewingSyncedJo.region,
-            previewingSyncedJo.joNo
-          );
-        } catch (dbErr) {
-          console.warn('Firestore live unapprove notice:', dbErr);
-        }
+        await removeJoApprovalFromFirestore(
+          result.sheets?.spreadsheetId || activeSpreadsheetId,
+          previewingSyncedJo.region,
+          previewingSyncedJo.joNo
+        );
       }
 
       if (result.sheets) {
@@ -824,6 +1106,10 @@ export const PwgDocumentationView: React.FC = () => {
         Boolean(err?.needsConsent) ||
         (err?.status === 403 &&
           (lowerMsg.includes('insufficient') || lowerMsg.includes('scope')));
+
+      if (typeof err?.authorizedAppUrl === 'string' && err.authorizedAppUrl) {
+        setUnauthorizedAppUrl(err.authorizedAppUrl);
+      }
 
       if (isConsentError) {
         clearAccessToken();
@@ -1272,19 +1558,116 @@ export const PwgDocumentationView: React.FC = () => {
   return (
     <div className="space-y-5 pb-6">
       {/* Top Workspace Header */}
-      <div className="p-5 rounded-2xl bg-[#1E293B] border border-[#CBD5E1]/20 text-white">
-        <div className="flex items-center gap-2 text-xs text-slate-300 font-medium">
-          <span>PWG Documentation</span>
-          <span aria-hidden="true">/</span>
-          <span className="text-[#38bdf8] font-semibold">JO Creation</span>
+      <div className="p-5 rounded-2xl bg-[#1E293B] border border-[#CBD5E1]/20 text-white space-y-3.5">
+        <div>
+          <div className="flex items-center gap-2 text-xs text-slate-300 font-medium">
+            <span>PWG Documentation</span>
+            <span aria-hidden="true">/</span>
+            <span className="text-[#38bdf8] font-semibold">JO Creation</span>
+          </div>
+          <h2 className="text-xl font-bold text-white tracking-tight mt-1">
+            JO Creation
+          </h2>
+          <p className="text-xs text-slate-300 mt-1">
+            Automatically synced with <strong>{northSheetLabel}</strong> ({mergedSyncedData?.northJo.length ?? 0}) and{' '}
+            <strong>{southSheetLabel}</strong> ({mergedSyncedData?.southJo.length ?? 0}) from the connected Google Sheet.
+          </p>
         </div>
-        <h2 className="text-xl font-bold text-white tracking-tight mt-1">
-          JO Creation
-        </h2>
-        <p className="text-xs text-slate-300 mt-1">
-          Automatically synced with <strong>{northSheetLabel}</strong> ({mergedSyncedData?.northJo.length ?? 0}) and{' '}
-          <strong>{southSheetLabel}</strong> ({mergedSyncedData?.southJo.length ?? 0}) from the JO-CONTRACT CREATION Google Sheet.
-        </p>
+
+        {/* One-Time Google Sheet Link Configuration */}
+        <div className="pt-3 border-t border-slate-700/80">
+          {!isEditingSheetLink && hasSavedSheetLink ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 rounded-xl bg-[#0F172A] border border-slate-700/80">
+              <div className="flex items-center gap-2 min-w-0">
+                <Link2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span className="text-xs font-semibold text-emerald-300 shrink-0">
+                  Saved Sheet Link:
+                </span>
+                <a
+                  href={activeSavedSheetUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={activeSavedSheetUrl}
+                  className="text-xs text-slate-200 hover:text-sky-300 underline truncate max-w-[260px] sm:max-w-[460px] inline-flex items-center gap-1"
+                >
+                  <span className="truncate">{activeSavedSheetUrl}</span>
+                  <ExternalLink className="w-3 h-3 shrink-0" />
+                </a>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSheetLinkInput(activeSavedSheetUrl);
+                  setSheetLinkError(null);
+                  setIsEditingSheetLink(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
+              >
+                <Pencil className="w-3 h-3" />
+                <span>Change Link</span>
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleSaveOneTimeSheetLink} className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="jo-one-time-sheet-link"
+                  className="text-xs font-semibold text-slate-200 flex items-center gap-1.5"
+                >
+                  <Link2 className="w-3.5 h-3.5 text-[#38bdf8]" />
+                  <span>Google Sheet Link for JO Approval (One-Time Setup)</span>
+                </label>
+                {hasSavedSheetLink && (
+                  <button
+                    type="button"
+                    disabled={isSavingSheetLink}
+                    onClick={() => {
+                      setIsEditingSheetLink(false);
+                      setSheetLinkError(null);
+                    }}
+                    className="text-[11px] font-semibold text-slate-300 hover:text-white underline cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  id="jo-one-time-sheet-link"
+                  type="text"
+                  value={sheetLinkInput}
+                  onChange={(e) => {
+                    setSheetLinkInput(e.target.value);
+                    if (sheetLinkError) setSheetLinkError(null);
+                  }}
+                  placeholder="Paste Google Sheets link (https://docs.google.com/spreadsheets/d/...)"
+                  disabled={isSavingSheetLink}
+                  className="flex-1 min-w-[240px] px-3 py-2 rounded-xl bg-[#0F172A] border border-slate-600 focus:border-[#38bdf8] focus:outline-none text-xs text-white placeholder:text-slate-400"
+                />
+                <button
+                  type="submit"
+                  disabled={isSavingSheetLink}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {isSavingSheetLink ? (
+                    <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isSavingSheetLink ? 'Saving Link...' : 'Save One-Time Link'}</span>
+                </button>
+              </div>
+
+              {sheetLinkError && (
+                <p className="text-xs text-rose-300 font-semibold flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{sheetLinkError}</span>
+                </p>
+              )}
+            </form>
+          )}
+        </div>
       </div>
 
       {/* Feedback Alerts */}
@@ -1870,9 +2253,19 @@ export const PwgDocumentationView: React.FC = () => {
                 </div>
 
                 {modalError && (
-                  <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-semibold flex items-center gap-2">
+                  <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-semibold flex flex-wrap items-center gap-2">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                     <span>{modalError}</span>
+                    {unauthorizedAppUrl && (
+                      <a
+                        href={unauthorizedAppUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline text-blue-700 hover:text-blue-900 font-bold"
+                      >
+                        Open Authorized App in New Tab
+                      </a>
+                    )}
                   </div>
                 )}
 

@@ -2429,6 +2429,7 @@ app.use((req, res, next) => {
 
   interface JoSourceConfig {
     spreadsheetId: string;
+    spreadsheetUrl?: string;
     northSheetName: string;
     southSheetName: string;
     approvalWebhookUrl?: string;
@@ -2437,6 +2438,7 @@ app.use((req, res, next) => {
 
   interface JoSourceConfigStatus {
     spreadsheetId: string;
+    spreadsheetUrl?: string;
     northSheetName: string;
     southSheetName: string;
     matchedNorthSheet: string | null;
@@ -2465,18 +2467,42 @@ app.use((req, res, next) => {
     return null;
   }
 
+  function extractSpreadsheetGid(rawInput: string): string | null {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return null;
+    const gidMatch = trimmed.match(/(?:[?#&])gid=(\d+)/i);
+    return gidMatch ? gidMatch[1] : null;
+  }
+
+  function buildCanonicalSpreadsheetUrl(spreadsheetId: string, gid?: string | null): string {
+    const base = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/edit`;
+    return gid ? `${base}#gid=${encodeURIComponent(gid)}` : base;
+  }
+
+  function sanitizeSpreadsheetUrlInput(rawInput: string, spreadsheetId: string): string {
+    const trimmed = String(rawInput || '').trim();
+    if (/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[a-zA-Z0-9-_]{20,}/i.test(trimmed)) {
+      return trimmed;
+    }
+    return buildCanonicalSpreadsheetUrl(spreadsheetId, extractSpreadsheetGid(trimmed));
+  }
+
   function loadJoSourceConfig(): JoSourceConfig {
     try {
       if (fs.existsSync(JO_SOURCE_CONFIG_FILE)) {
         const raw = fs.readFileSync(JO_SOURCE_CONFIG_FILE, 'utf-8');
         const parsed = JSON.parse(raw);
-        const id = extractSpreadsheetId(parsed?.spreadsheetId || '');
+        const id = extractSpreadsheetId(parsed?.spreadsheetUrl || parsed?.spreadsheetId || '');
         if (id) {
           const validWebhook = parsed?.approvalWebhookUrl
             ? sanitizeAppsScriptWebhookUrl(parsed.approvalWebhookUrl)
             : null;
+          const spreadsheetUrl = parsed?.spreadsheetUrl
+            ? sanitizeSpreadsheetUrlInput(String(parsed.spreadsheetUrl), id)
+            : buildCanonicalSpreadsheetUrl(id);
           return {
             spreadsheetId: id,
+            spreadsheetUrl,
             northSheetName: String(parsed?.northSheetName || DEFAULT_NORTH_JO_SHEET_NAME).trim() || DEFAULT_NORTH_JO_SHEET_NAME,
             southSheetName: String(parsed?.southSheetName || DEFAULT_SOUTH_JO_SHEET_NAME).trim() || DEFAULT_SOUTH_JO_SHEET_NAME,
             ...(validWebhook ? { approvalWebhookUrl: validWebhook } : {}),
@@ -2489,6 +2515,7 @@ app.use((req, res, next) => {
     }
     return {
       spreadsheetId: DEFAULT_JO_SPREADSHEET_ID,
+      spreadsheetUrl: buildCanonicalSpreadsheetUrl(DEFAULT_JO_SPREADSHEET_ID),
       northSheetName: DEFAULT_NORTH_JO_SHEET_NAME,
       southSheetName: DEFAULT_SOUTH_JO_SHEET_NAME,
     };
@@ -2507,8 +2534,15 @@ app.use((req, res, next) => {
           ? sanitizeAppsScriptWebhookUrl(existing.approvalWebhookUrl)
           : null;
 
+    const resolvedUrl = cfg.spreadsheetUrl
+      ? sanitizeSpreadsheetUrlInput(cfg.spreadsheetUrl, cfg.spreadsheetId)
+      : cfg.spreadsheetId === existing.spreadsheetId && existing.spreadsheetUrl
+        ? existing.spreadsheetUrl
+        : buildCanonicalSpreadsheetUrl(cfg.spreadsheetId);
+
     const payload: JoSourceConfig = {
       spreadsheetId: cfg.spreadsheetId,
+      spreadsheetUrl: resolvedUrl,
       northSheetName: cfg.northSheetName.trim() || DEFAULT_NORTH_JO_SHEET_NAME,
       southSheetName: cfg.southSheetName.trim() || DEFAULT_SOUTH_JO_SHEET_NAME,
       ...(nextWebhook ? { approvalWebhookUrl: nextWebhook } : {}),
@@ -2834,6 +2868,7 @@ app.use((req, res, next) => {
     southJo: [],
     sourceConfig: {
       spreadsheetId: initialJoCfg.spreadsheetId,
+      spreadsheetUrl: initialJoCfg.spreadsheetUrl,
       northSheetName: initialJoCfg.northSheetName,
       southSheetName: initialJoCfg.southSheetName,
       matchedNorthSheet: null,
@@ -3210,20 +3245,31 @@ app.use((req, res, next) => {
           effectiveReadToken
         );
 
-        const matchedNorth = findMatchingTab(tabs, [
+        let matchedNorth = findMatchingTab(tabs, [
           activeCfg.northSheetName,
           'WebNorth',
           'NorthJO',
+          'North JO',
+          'North',
         ]);
         const matchedSouth = findMatchingTab(tabs, [
           activeCfg.southSheetName,
           'WebSouth',
           'SouthJO',
+          'South JO',
+          'South',
         ]);
+        if (!matchedNorth && !matchedSouth && tabs.length > 0) {
+          const urlGid = activeCfg.spreadsheetUrl
+            ? extractSpreadsheetGid(activeCfg.spreadsheetUrl)
+            : null;
+          matchedNorth =
+            (urlGid ? tabs.find((t) => t.gid === urlGid) : null) || tabs[0];
+        }
 
         const missingTabs: string[] = [];
         if (!matchedNorth) missingTabs.push(activeCfg.northSheetName);
-        if (!matchedSouth) missingTabs.push(activeCfg.southSheetName);
+        if (!matchedSouth && tabs.length > 1) missingTabs.push(activeCfg.southSheetName);
 
         const [northRes, southRes] = await Promise.all([
           fetchJoSheetTab(activeCfg.spreadsheetId, 'NorthJO', matchedNorth, siteMap, effectiveReadToken),
@@ -3282,6 +3328,7 @@ app.use((req, res, next) => {
 
         const sourceConfig: JoSourceConfigStatus = {
           spreadsheetId: activeCfg.spreadsheetId,
+          spreadsheetUrl: activeCfg.spreadsheetUrl,
           northSheetName: activeCfg.northSheetName,
           southSheetName: activeCfg.southSheetName,
           matchedNorthSheet: matchedNorth?.name || null,
@@ -3585,7 +3632,8 @@ app.use((req, res, next) => {
     try {
       const token = getAuthToken(req);
       const body = req.body || {};
-      const spreadsheetId = extractSpreadsheetId(body.spreadsheetUrlOrId || body.spreadsheetId || '');
+      const rawUrlOrId = String(body.spreadsheetUrlOrId || body.spreadsheetId || '').trim();
+      const spreadsheetId = extractSpreadsheetId(rawUrlOrId);
       if (!spreadsheetId) {
         return res.status(400).json({
           success: false,
@@ -3599,14 +3647,22 @@ app.use((req, res, next) => {
       const southSheetName =
         String(body.southSheetName || DEFAULT_SOUTH_JO_SHEET_NAME).trim() ||
         DEFAULT_SOUTH_JO_SHEET_NAME;
+      const urlGid = extractSpreadsheetGid(rawUrlOrId);
 
-      const { tabs, needsAuth } = await discoverSpreadsheetTabs(spreadsheetId, token);
+      // Prefer user OAuth token or service account token so private sheets also work cleanly
+      let readToken = token;
+      if (!readToken) {
+        const saRes = await getServiceAccountAccessToken();
+        if (saRes.token) readToken = saRes.token;
+      }
+
+      const { tabs, needsAuth } = await discoverSpreadsheetTabs(spreadsheetId, readToken);
       if (needsAuth) {
         return res.status(401).json({
           success: false,
           needsAuth: true,
           error:
-            'This Google Sheet is private. Please sign in with Google (or share it as "Anyone with the link can view") to sync WebNorth and WebSouth.',
+            'This Google Sheet is private. Please sign in with Google (or share it as "Anyone with the link can view") to sync JO data.',
         });
       }
 
@@ -3618,19 +3674,28 @@ app.use((req, res, next) => {
         });
       }
 
-      const matchedNorth = findMatchingTab(tabs, [northSheetName, 'WebNorth', 'NorthJO']);
-      const matchedSouth = findMatchingTab(tabs, [southSheetName, 'WebSouth', 'SouthJO']);
+      let matchedNorth = findMatchingTab(tabs, [
+        northSheetName,
+        'WebNorth',
+        'NorthJO',
+        'North JO',
+        'North',
+      ]);
+      const matchedSouth = findMatchingTab(tabs, [
+        southSheetName,
+        'WebSouth',
+        'SouthJO',
+        'South JO',
+        'South',
+      ]);
       if (!matchedNorth && !matchedSouth) {
-        return res.status(400).json({
-          success: false,
-          error: `Neither "${northSheetName}" nor "${southSheetName}" was found. Available tabs: ${tabs
-            .map((t) => t.name)
-            .join(', ')}`,
-        });
+        matchedNorth = (urlGid ? tabs.find((t) => t.gid === urlGid) : null) || tabs[0];
       }
 
+      const resolvedUrl = sanitizeSpreadsheetUrlInput(rawUrlOrId, spreadsheetId);
       saveJoSourceConfig({
         spreadsheetId,
+        spreadsheetUrl: resolvedUrl,
         northSheetName: matchedNorth?.name || northSheetName,
         southSheetName: matchedSouth?.name || southSheetName,
       });

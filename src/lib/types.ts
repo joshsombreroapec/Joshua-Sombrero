@@ -377,6 +377,7 @@ export interface SyncedJoSummary {
 
 export interface JoSourceConfigStatus {
   spreadsheetId: string;
+  spreadsheetUrl?: string;
   northSheetName: string;
   southSheetName: string;
   matchedNorthSheet?: string | null;

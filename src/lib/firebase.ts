@@ -106,9 +106,12 @@ const SPREADSHEET_ID_MAX_LEN = 120;
 const SPREADSHEET_ID_MIN_LEN = 10;
 const SPREADSHEET_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 
+const SPREADSHEET_URL_MAX_LEN = 500;
+const SHEET_NAME_MAX_LEN = 100;
+
 const JO_NO_MAX_LEN = 100;
-const JO_NO_MIN_LEN = 2;
-const JO_NO_REGEX = /^[a-zA-Z0-9_\-./ ]+$/;
+const JO_NO_MIN_LEN = 1;
+const JO_NO_REGEX = /^[a-zA-Z0-9_\-./#():, ]+$/;
 
 const TARGET_COLUMN_MAX_LEN = 5;
 const TARGET_COLUMN_REGEX = /^[A-Z]+$/;
@@ -129,6 +132,25 @@ export interface FirestoreJoApproval {
   syncedToGoogleSheet: boolean;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+}
+
+export interface FirestoreJoSourceConfig {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  northSheetName: string;
+  southSheetName: string;
+  updatedByUid: string;
+  updatedByName: string;
+  updatedAt?: Timestamp | null;
+}
+
+export function extractSpreadsheetIdFromLink(rawInput: string): string | null {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return null;
+  const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]{10,120})/);
+  if (urlMatch) return urlMatch[1];
+  if (/^[a-zA-Z0-9-_]{15,120}$/.test(trimmed)) return trimmed;
+  return null;
 }
 
 export function makeJoApprovalDocId(
@@ -235,33 +257,90 @@ export function subscribeJoApprovals(
   }
 
   const path = 'jo_approvals';
+  // Single-field query matches `allow list: if isAuthorizedApprover() && existing().status == 'APPROVED';`
+  // with zero composite index required, then filters cleanly to cleanSheetId client-side.
   const q = query(
     collection(db, path),
-    where('status', '==', 'APPROVED'),
-    where('spreadsheetId', '==', cleanSheetId)
+    where('status', '==', 'APPROVED')
   );
 
   return onSnapshot(
     q,
     (snapshot) => {
-      const items: FirestoreJoApproval[] = snapshot.docs.map((docSnap) => {
-        const data = docSnap.data() as Record<string, any>;
-        return {
-          id: docSnap.id,
-          spreadsheetId: String(data.spreadsheetId || cleanSheetId),
-          region: data.region === 'SouthJO' ? 'SouthJO' : 'NorthJO',
-          joNo: String(data.joNo || ''),
-          rowNumber: Number(data.rowNumber) || 1,
-          targetColumn: String(data.targetColumn || 'Q'),
-          status: 'APPROVED',
-          approvedByUid: String(data.approvedByUid || ''),
-          approvedByName: String(data.approvedByName || 'Authorized Approver'),
-          syncedToGoogleSheet: Boolean(data.syncedToGoogleSheet),
-          createdAt: (data.createdAt as Timestamp) || null,
-          updatedAt: (data.updatedAt as Timestamp) || null,
-        };
-      });
+      const items: FirestoreJoApproval[] = snapshot.docs
+        .map((docSnap) => {
+          const data = docSnap.data() as Record<string, any>;
+          return {
+            id: docSnap.id,
+            spreadsheetId: String(data.spreadsheetId || ''),
+            region: (data.region === 'SouthJO' ? 'SouthJO' : 'NorthJO') as JoSheetRegion,
+            joNo: String(data.joNo || ''),
+            rowNumber: Number(data.rowNumber) || 1,
+            targetColumn: String(data.targetColumn || 'Q'),
+            status: 'APPROVED' as const,
+            approvedByUid: String(data.approvedByUid || ''),
+            approvedByName: String(data.approvedByName || 'Authorized Approver'),
+            syncedToGoogleSheet: Boolean(data.syncedToGoogleSheet),
+            createdAt: (data.createdAt as Timestamp) || null,
+            updatedAt: (data.updatedAt as Timestamp) || null,
+          };
+        })
+        .filter((item) => item.spreadsheetId === cleanSheetId);
       onUpdate(items);
+    },
+    (error) => {
+      if (onError) {
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch (wrappedErr) {
+          onError(
+            wrappedErr instanceof Error
+              ? wrappedErr
+              : new Error(String(wrappedErr))
+          );
+        }
+        return;
+      }
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export function subscribeJoSourceConfig(
+  onUpdate: (cfg: FirestoreJoSourceConfig | null) => void,
+  onError?: (err: Error) => void
+): () => void {
+  if (!canUseLiveFirestoreSync()) {
+    return () => {};
+  }
+
+  const path = 'app_config/jo_source';
+  const docRef = doc(db, 'app_config', 'jo_source');
+
+  return onSnapshot(
+    docRef,
+    (docSnap) => {
+      if (!docSnap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const data = docSnap.data() as Record<string, any>;
+      const spreadsheetId = String(data.spreadsheetId || '').trim();
+      if (!spreadsheetId || !SPREADSHEET_ID_REGEX.test(spreadsheetId)) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate({
+        spreadsheetId,
+        spreadsheetUrl:
+          String(data.spreadsheetUrl || '').trim() ||
+          `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+        northSheetName: String(data.northSheetName || 'WebNorth').trim() || 'WebNorth',
+        southSheetName: String(data.southSheetName || 'WebSouth').trim() || 'WebSouth',
+        updatedByUid: String(data.updatedByUid || ''),
+        updatedByName: String(data.updatedByName || 'Authorized Approver'),
+        updatedAt: (data.updatedAt as Timestamp) || null,
+      });
     },
     (error) => {
       if (onError) {
@@ -279,6 +358,86 @@ export function subscribeJoApprovals(
       handleFirestoreError(error, OperationType.GET, path);
     }
   );
+}
+
+export async function saveJoSourceConfigToFirestore(params: {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  northSheetName?: string;
+  southSheetName?: string;
+}): Promise<boolean> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || !isAuthorizedApproverEmail(user.email)) {
+    return false;
+  }
+
+  const spreadsheetId = String(params.spreadsheetId || '')
+    .trim()
+    .slice(0, SPREADSHEET_ID_MAX_LEN);
+  if (
+    spreadsheetId.length < SPREADSHEET_ID_MIN_LEN ||
+    !SPREADSHEET_ID_REGEX.test(spreadsheetId)
+  ) {
+    throw new Error('Invalid Google Spreadsheet ID.');
+  }
+
+  const spreadsheetUrl = (
+    String(params.spreadsheetUrl || '').trim() ||
+    `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`
+  ).slice(0, SPREADSHEET_URL_MAX_LEN);
+
+  const northSheetName =
+    String(params.northSheetName || 'WebNorth')
+      .trim()
+      .slice(0, SHEET_NAME_MAX_LEN) || 'WebNorth';
+  const southSheetName =
+    String(params.southSheetName || 'WebSouth')
+      .trim()
+      .slice(0, SHEET_NAME_MAX_LEN) || 'WebSouth';
+
+  const rawName = String(
+    user.displayName || user.email || 'Authorized Approver'
+  )
+    .replace(/@.*/, '')
+    .trim()
+    .slice(0, APPROVED_BY_NAME_MAX_LEN);
+  const updatedByName = rawName || 'Authorized Approver';
+
+  const path = 'app_config/jo_source';
+  const docRef = doc(db, 'app_config', 'jo_source');
+
+  let exists = false;
+  try {
+    const snap = await getDoc(docRef);
+    exists = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  const payload = {
+    spreadsheetId,
+    spreadsheetUrl,
+    northSheetName,
+    southSheetName,
+    updatedByUid: user.uid,
+    updatedByName,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (exists) {
+      await updateDoc(docRef, payload);
+    } else {
+      await setDoc(docRef, payload);
+    }
+    return true;
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      exists ? OperationType.UPDATE : OperationType.CREATE,
+      path
+    );
+  }
 }
 
 export async function saveJoApprovalToFirestore(params: {

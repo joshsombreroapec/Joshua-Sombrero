@@ -21,9 +21,9 @@
         "joNo": {
           "type": "string",
           "description": "Job Order number.",
-          "minLength": 2,
+          "minLength": 1,
           "maxLength": 100,
-          "pattern": "^[a-zA-Z0-9_\\-./ ]+$"
+          "pattern": "^[a-zA-Z0-9_\\-./#():, ]+$"
         },
         "rowNumber": {
           "type": "integer",
@@ -83,6 +83,64 @@
         "updatedAt"
       ]
     },
+    "JoSourceConfig": {
+      "title": "JO Google Sheet Source Link",
+      "description": "One-time persisted Google Sheet link and tab mapping for JO Creation approval sync.",
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "Target Google Spreadsheet ID.",
+          "minLength": 10,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "spreadsheetUrl": {
+          "type": "string",
+          "description": "Full Google Sheets URL saved by the authorized user.",
+          "minLength": 10,
+          "maxLength": 500
+        },
+        "northSheetName": {
+          "type": "string",
+          "description": "North region tab name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "southSheetName": {
+          "type": "string",
+          "description": "South region tab name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the authorized user who configured the link.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByName": {
+          "type": "string",
+          "description": "Display label of the user who saved the link.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "spreadsheetUrl",
+        "northSheetName",
+        "southSheetName",
+        "updatedByUid",
+        "updatedByName",
+        "updatedAt"
+      ]
+    },
     "AdminUser": {
       "title": "Admin User",
       "description": "Privileged administrator marker document keyed by Firebase Auth UID.",
@@ -113,6 +171,10 @@
     "/jo_approvals/{approvalId}": {
       "schema": { "$ref": "#/entities/JoApproval" },
       "description": "Live Job Order approvals synced in real time across authorized approvers and sheets."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/JoSourceConfig" },
+      "description": "Persistent one-time Google Sheet source link configuration (/app_config/jo_source)."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
