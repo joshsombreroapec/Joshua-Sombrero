@@ -917,28 +917,43 @@ export const PwgDocumentationView: React.FC = () => {
     setModalError(null);
     setUnauthorizedAppUrl(null);
     try {
-      // Ensure authorized Firebase Auth session before committing live database approval
-      if (forceConsentPopup || !canUseLiveFirestoreSync()) {
-        const signInRes = await googleSignIn(forceConsentPopup);
-        if (signInRes?.accessToken) {
-          token = signInRes.accessToken;
-          setHasGoogleSession(true);
+      const serverCanWriteSheet = Boolean(
+        mergedSyncedData?.sourceConfig?.sheetWriteConfigured
+      );
+
+      // Best-effort Google sign-in only when no OAuth token is present or user explicitly requested retry;
+      // NEVER block approval if popup is closed, blocked, or preview domain is unauthorized.
+      if (forceConsentPopup || (!token && !serverCanWriteSheet)) {
+        try {
+          const signInRes = await googleSignIn(forceConsentPopup);
+          if (signInRes?.accessToken) {
+            token = signInRes.accessToken;
+            setHasGoogleSession(true);
+          }
+        } catch (signInErr: any) {
+          if (forceConsentPopup) {
+            setModalError(signInErr?.message || 'Google sign-in did not complete.');
+            if (
+              typeof signInErr?.authorizedAppUrl === 'string' &&
+              signInErr.authorizedAppUrl
+            ) {
+              setUnauthorizedAppUrl(signInErr.authorizedAppUrl);
+            }
+            return;
+          }
+          // Non-blocking: proceed straight to approval & linked Google Sheet sync
         }
       }
 
       const signedInUser = auth.currentUser;
-      const activeEmail = (signedInUser?.email || getCurrentUserEmail() || currentEmail || '')
+      const activeEmail = (
+        signedInUser?.email ||
+        getCurrentUserEmail() ||
+        currentEmail ||
+        ''
+      )
         .trim()
         .toLowerCase();
-
-      if (!signedInUser || !signedInUser.emailVerified || !isAuthorizedApproverEmail(activeEmail)) {
-        setModalError(
-          activeEmail
-            ? `"${activeEmail}" is not authorized to sync approvals to the live database. Sign in as jmerquiado@gmail.com, jmerquiado.apec@gmail.com, joshsombrero.apec@gmail.com, or jsombrero19@gmail.com.`
-            : 'Please complete Google Sign-In as an authorized approver to sync this approval to the live database.'
-        );
-        return;
-      }
 
       const result = await approveSyncedJoRecord(
         previewingSyncedJo.region,
@@ -958,32 +973,36 @@ export const PwgDocumentationView: React.FC = () => {
       const isSyncedToSheet = result.syncedToGoogleSheet === true;
       const resolvedRowNumber = Math.max(
         0,
-        Math.floor(Number(result.updatedRecord?.rowNumber || previewingSyncedJo.rowNumber || 1))
+        Math.floor(
+          Number(result.updatedRecord?.rowNumber || previewingSyncedJo.rowNumber || 1)
+        )
       );
       const targetSpreadsheetId =
         result.sheets?.spreadsheetId || activeSpreadsheetId;
       const approverName = (
-        signedInUser.displayName ||
+        signedInUser?.displayName ||
         (activeEmail ? activeEmail.split('@')[0] : '') ||
         'Authorized Approver'
       )
         .trim()
         .slice(0, 120);
 
-      const syncedToLiveDb = await saveJoApprovalToFirestore({
-        spreadsheetId: targetSpreadsheetId,
-        region: previewingSyncedJo.region,
-        joNo: previewingSyncedJo.joNo,
-        rowNumber: resolvedRowNumber,
-        targetColumn: targetCol,
-        approvedByName: approverName,
-        syncedToGoogleSheet: isSyncedToSheet,
-      });
-
-      if (!syncedToLiveDb) {
-        throw new Error(
-          'Live database sync did not complete. Please verify your authorized Google Sign-In and try again.'
-        );
+      // Sync live to Cloud Firestore whenever authenticated as an authorized approver (non-blocking)
+      let syncedToLiveDb = false;
+      if (canUseLiveFirestoreSync()) {
+        try {
+          syncedToLiveDb = await saveJoApprovalToFirestore({
+            spreadsheetId: targetSpreadsheetId,
+            region: previewingSyncedJo.region,
+            joNo: previewingSyncedJo.joNo,
+            rowNumber: resolvedRowNumber,
+            targetColumn: targetCol,
+            approvedByName: approverName,
+            syncedToGoogleSheet: isSyncedToSheet,
+          });
+        } catch (dbErr: any) {
+          console.warn('Live database sync notice:', dbErr?.message || dbErr);
+        }
       }
 
       if (result.updatedRecord) {
@@ -1010,17 +1029,25 @@ export const PwgDocumentationView: React.FC = () => {
         previewingSyncedJo.region === 'NorthJO' ? northSheetLabel : southSheetLabel;
       const approverLabel = result.approvedBy || activeEmail || approverName;
 
-      if (isSyncedToSheet) {
+      if (isSyncedToSheet && syncedToLiveDb) {
         showToast(
-          `${previewingSyncedJo.joNo} approved (${approverLabel}) — synced live to database & Column ${targetCol} (${recSheetLabel}).`
+          `${previewingSyncedJo.joNo} approved (${approverLabel}) — synced live to database & linked Google Sheet Column ${targetCol} (${recSheetLabel}).`
         );
-      } else {
+      } else if (isSyncedToSheet) {
+        showToast(
+          `${previewingSyncedJo.joNo} approved (${approverLabel}) — synced directly to linked Google Sheet Column ${targetCol} (${recSheetLabel}).`
+        );
+      } else if (syncedToLiveDb) {
         showToast(
           `${previewingSyncedJo.joNo} approved (${approverLabel}) and synced live to the database!`
         );
+      } else {
+        showToast(
+          `${previewingSyncedJo.joNo} approved and saved! Open Linked Sheet or Sign In with Google to push Column ${targetCol} directly.`
+        );
       }
     } catch (err: any) {
-      setModalError(err?.message || 'Failed to approve Job Order and sync to database.');
+      setModalError(err?.message || 'Failed to approve Job Order.');
       if (typeof err?.authorizedAppUrl === 'string' && err.authorizedAppUrl) {
         setUnauthorizedAppUrl(err.authorizedAppUrl);
       }
@@ -1041,8 +1068,8 @@ export const PwgDocumentationView: React.FC = () => {
     setModalError(null);
     setUnauthorizedAppUrl(null);
     try {
-      if (forceConsentPopup || (isDbOnlyPending && !canUseLiveFirestoreSync())) {
-        const signInRes = await googleSignIn(forceConsentPopup);
+      if (forceConsentPopup) {
+        const signInRes = await googleSignIn(true);
         if (!signInRes?.accessToken) {
           setNeedsSheetConsentRetry(true);
           setModalError(
@@ -1064,11 +1091,15 @@ export const PwgDocumentationView: React.FC = () => {
       );
 
       if (canUseLiveFirestoreSync()) {
-        await removeJoApprovalFromFirestore(
-          result.sheets?.spreadsheetId || activeSpreadsheetId,
-          previewingSyncedJo.region,
-          previewingSyncedJo.joNo
-        );
+        try {
+          await removeJoApprovalFromFirestore(
+            result.sheets?.spreadsheetId || activeSpreadsheetId,
+            previewingSyncedJo.region,
+            previewingSyncedJo.joNo
+          );
+        } catch (dbErr: any) {
+          console.warn('Firestore live unapprove notice:', dbErr?.message || dbErr);
+        }
       }
 
       if (result.sheets) {
@@ -2077,15 +2108,25 @@ export const PwgDocumentationView: React.FC = () => {
               </div>
               <div className="flex items-center gap-2">
                 {isWebAppApproved(previewingSyncedJo) ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border bg-emerald-500/20 border-emerald-400/40 text-emerald-200">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>
                         {previewingSyncedJo.webAppApprovalSynced
                           ? `Approved · Col ${getApprovalTargetCol(previewingSyncedJo)}`
-                          : 'Approved · Live DB'}
+                          : 'Approved · Saved'}
                       </span>
                     </span>
+                    <a
+                      href={activeSavedSheetUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Open the linked Google Sheet in a new tab"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-sky-200 border border-sky-400/40 text-xs font-semibold"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Linked Sheet</span>
+                    </a>
                     <button
                       type="button"
                       disabled={isRemovingApproval}
@@ -2271,13 +2312,9 @@ export const PwgDocumentationView: React.FC = () => {
 
                 <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
                   <span className="text-[11px] font-semibold text-emerald-700">
-                    {isLiveDbConnected
-                      ? hasGoogleSession || mergedSyncedData?.sourceConfig?.sheetWriteConfigured
-                        ? `Live Database & Column ${getApprovalTargetCol(previewingSyncedJo)} sync active`
-                        : 'Syncs APPROVED live to database automatically'
-                      : hasGoogleSession
-                        ? `Google session active — writes Column ${getApprovalTargetCol(previewingSyncedJo)} live`
-                        : 'Approvers proceed immediately'}
+                    {hasGoogleSession || mergedSyncedData?.sourceConfig?.sheetWriteConfigured
+                      ? `Proceeds immediately to Column ${getApprovalTargetCol(previewingSyncedJo)} in your linked Google Sheet`
+                      : 'Proceeds immediately — no blocking'}
                   </span>
 
                   <div className="flex flex-wrap items-center gap-2">

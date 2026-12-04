@@ -3782,11 +3782,20 @@ app.use((req, res, next) => {
       }
 
       let headerRowIndex = 0;
-      for (let r = 0; r < Math.min(values.length, 5); r++) {
+      for (let r = 0; r < Math.min(values.length, 10); r++) {
         const normalized = values[r].map((h) =>
           String(h || '').trim().toUpperCase().replace(/\s+/g, ' ')
         );
-        if (normalized.some((h) => h === 'JO NO' || h === 'JO NUMBER')) {
+        if (
+          normalized.some(
+            (h) =>
+              h === 'JO NO' ||
+              h === 'JO NO.' ||
+              h === 'JO NUMBER' ||
+              h === 'JOB ORDER NO' ||
+              h.includes('JO NO')
+          )
+        ) {
           headerRowIndex = r;
           break;
         }
@@ -3807,7 +3816,7 @@ app.use((req, res, next) => {
         return -1;
       };
 
-      const idxJoNo = findCol(['JO NO', 'JO NUMBER']);
+      const idxJoNo = findCol(['JO NO', 'JO NO.', 'JO NUMBER', 'J.O. NO', 'JOB ORDER NO', 'JO #']);
       const idxExplicitWebApp = findCol(['WEB APP APPROVAL']);
       const idxApproval = findCol([
         'ENGR OTAN APPROVAL',
@@ -4554,8 +4563,11 @@ app.use((req, res, next) => {
 
       const activeCfg = loadJoSourceConfig();
       const activeSpreadsheetId = activeCfg.spreadsheetId;
-      // Avoid slow pre-sync when cache/snapshot is already loaded; writeApprovalToGoogleSheet reads the live tab directly.
-      if (joSheetsCache.northJo.length === 0 && joSheetsCache.southJo.length === 0) {
+      // Refresh if cache belongs to another linked spreadsheet or hasn't loaded yet
+      if (
+        joSheetsCache.spreadsheetId !== activeSpreadsheetId ||
+        (joSheetsCache.northJo.length === 0 && joSheetsCache.southJo.length === 0)
+      ) {
         await ensureJoSheetsCache(token, false);
       }
       const sheetName =
