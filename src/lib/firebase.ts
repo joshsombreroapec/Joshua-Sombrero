@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { getAuth, User } from 'firebase/auth';
 import {
   getFirestore,
   doc,
@@ -29,6 +29,38 @@ export const AUTHORIZED_JO_APPROVER_EMAILS = new Set([
   'jmerquiado@gmail.com',
   'jmerquiado.apec@gmail.com',
 ]);
+
+export function getFirebaseUserEmail(
+  user: Pick<User, 'email' | 'providerData'> | null | undefined
+): string | null {
+  if (!user) return null;
+  const direct =
+    typeof user.email === 'string' ? user.email.trim().toLowerCase() : '';
+  if (direct) return direct;
+  if (Array.isArray(user.providerData)) {
+    for (const provider of user.providerData) {
+      const providerEmail =
+        typeof provider?.email === 'string'
+          ? provider.email.trim().toLowerCase()
+          : '';
+      if (providerEmail) return providerEmail;
+    }
+  }
+  return null;
+}
+
+export function isFirebaseUserVerified(
+  user: Pick<User, 'emailVerified' | 'providerData'> | null | undefined
+): boolean {
+  if (!user) return false;
+  if (user.emailVerified) return true;
+  return Boolean(
+    Array.isArray(user.providerData) &&
+      user.providerData.some(
+        (p) => p?.providerId === 'google.com' && Boolean(p?.email?.trim())
+      )
+  );
+}
 
 export function isAuthorizedApproverEmail(email?: string | null): boolean {
   if (!email) return false;
@@ -61,21 +93,56 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function parseFirestoreErrorMessage(err: unknown): {
+  message: string;
+  isPermissionDenied: boolean;
+  path: string | null;
+  email: string | null;
+} {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown database error');
+  let message = raw;
+  let path: string | null = null;
+  let email: string | null = null;
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      message = parsed.error.trim();
+      path = typeof parsed.path === 'string' ? parsed.path : null;
+      email =
+        typeof parsed.authInfo?.email === 'string'
+          ? parsed.authInfo.email
+          : parsed.authInfo?.providerInfo?.find((p) => p?.email)?.email || null;
+    }
+  } catch {
+    // Plain error string
+  }
+
+  const lower = message.toLowerCase();
+  const isPermissionDenied =
+    lower.includes('permission') ||
+    lower.includes('insufficient') ||
+    lower.includes('permission-denied');
+
+  return { message, isPermissionDenied, path, email };
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  const current = auth.currentUser;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: current?.uid,
+      email: getFirebaseUserEmail(current),
+      emailVerified: isFirebaseUserVerified(current),
+      isAnonymous: current?.isAnonymous,
+      tenantId: current?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        current?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -213,6 +280,7 @@ function sanitizeJoApprovalPayload(params: {
   const rawName = String(
     params.approvedByName ||
       auth.currentUser?.displayName ||
+      getFirebaseUserEmail(auth.currentUser) ||
       'Authorized Approver'
   )
     .replace(/@.*/, '')
@@ -235,10 +303,11 @@ function sanitizeJoApprovalPayload(params: {
 
 export function canUseLiveFirestoreSync(): boolean {
   const user = auth.currentUser;
+  const email = getFirebaseUserEmail(user);
   return Boolean(
     user &&
-      user.emailVerified &&
-      isAuthorizedApproverEmail(user.email)
+      isFirebaseUserVerified(user) &&
+      isAuthorizedApproverEmail(email)
   );
 }
 
@@ -367,7 +436,8 @@ export async function saveJoSourceConfigToFirestore(params: {
   southSheetName?: string;
 }): Promise<boolean> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || !isAuthorizedApproverEmail(user.email)) {
+  const email = getFirebaseUserEmail(user);
+  if (!user || !isFirebaseUserVerified(user) || !isAuthorizedApproverEmail(email)) {
     return false;
   }
 
@@ -396,7 +466,7 @@ export async function saveJoSourceConfigToFirestore(params: {
       .slice(0, SHEET_NAME_MAX_LEN) || 'WebSouth';
 
   const rawName = String(
-    user.displayName || user.email || 'Authorized Approver'
+    user.displayName || email || 'Authorized Approver'
   )
     .replace(/@.*/, '')
     .trim()
@@ -450,7 +520,8 @@ export async function saveJoApprovalToFirestore(params: {
   syncedToGoogleSheet: boolean;
 }): Promise<boolean> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || !isAuthorizedApproverEmail(user.email)) {
+  const email = getFirebaseUserEmail(user);
+  if (!user || !isFirebaseUserVerified(user) || !isAuthorizedApproverEmail(email)) {
     return false;
   }
 

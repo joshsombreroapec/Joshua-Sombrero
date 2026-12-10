@@ -7,7 +7,7 @@ import {
   User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { auth } from './firebase';
+import { auth, getFirebaseUserEmail } from './firebase';
 
 export { auth };
 
@@ -116,10 +116,22 @@ const pickPreferredAuthorizedAppUrl = (domains: string[]): string | null => {
 
   const preDomains = domains.filter((d) => /^ais-pre-.*\.run\.app$/i.test(d));
   const devDomains = domains.filter((d) => /^ais-dev-.*\.run\.app$/i.test(d));
+  const cloudRunDomains = domains.filter(
+    (d) =>
+      /\.run\.app$/i.test(d) &&
+      !/^ais-(?:dev|pre|mob)-/i.test(d)
+  );
+  const aiStudioDomains = domains.filter((d) => /\.ai\.studio$/i.test(d));
 
   const chosen = preferDev
-    ? devDomains[devDomains.length - 1] || preDomains[preDomains.length - 1]
-    : preDomains[preDomains.length - 1] || devDomains[devDomains.length - 1];
+    ? devDomains[devDomains.length - 1] ||
+      preDomains[preDomains.length - 1] ||
+      cloudRunDomains[cloudRunDomains.length - 1] ||
+      aiStudioDomains[aiStudioDomains.length - 1]
+    : preDomains[preDomains.length - 1] ||
+      cloudRunDomains[cloudRunDomains.length - 1] ||
+      aiStudioDomains[aiStudioDomains.length - 1] ||
+      devDomains[devDomains.length - 1];
 
   return chosen ? `https://${chosen}` : null;
 };
@@ -272,7 +284,7 @@ const signInViaGisTokenClient = async (
     );
   }
 
-  const signedInEmail = auth.currentUser?.email?.trim();
+  const signedInEmail = getFirebaseUserEmail(auth.currentUser) || undefined;
   const promptValue = forceConsent
     ? 'consent select_account'
     : signedInEmail && !selectAccount
@@ -431,7 +443,7 @@ export const googleSignIn = async (
         );
       }
 
-      const signedInEmail = auth.currentUser?.email?.trim();
+      const signedInEmail = getFirebaseUserEmail(auth.currentUser);
       const customParams: Record<string, string> = {
         include_granted_scopes: 'true',
       };
@@ -523,9 +535,7 @@ export const clearAccessToken = (): void => {
 };
 
 export const getCurrentUserEmail = (): string | null => {
-  return auth.currentUser?.email
-    ? auth.currentUser.email.trim().toLowerCase()
-    : null;
+  return getFirebaseUserEmail(auth.currentUser);
 };
 
 export const logout = async () => {

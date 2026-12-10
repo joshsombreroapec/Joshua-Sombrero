@@ -6,6 +6,7 @@ import {
   logout,
   subscribeAccessToken,
 } from '../lib/auth';
+import { getFirebaseUserEmail } from '../lib/firebase';
 import { LogOut, User as UserIcon, ShieldCheck, ExternalLink } from 'lucide-react';
 
 interface GoogleSignInButtonProps {
@@ -116,7 +117,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
               )}
               <div className="truncate text-xs">
                 <p className="font-semibold text-white truncate">
-                  {user.displayName || user.email}
+                  {user.displayName || getFirebaseUserEmail(user) || 'Google User'}
                 </p>
                 {hasSheetsToken ? (
                   <span className="flex items-center gap-1 text-[10px] text-emerald-400 font-bold">
@@ -167,7 +168,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
               {user.displayName || 'Authorized User'}
             </p>
             <p className="text-xs text-[#334155] truncate font-semibold">
-              {user.email}
+              {getFirebaseUserEmail(user) || 'Google Account'}
             </p>
           </div>
           {!hasSheetsToken && (
